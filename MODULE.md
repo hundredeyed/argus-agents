@@ -23,10 +23,14 @@ would either get that token or nothing, and nobody would know afterwards what an
   may send prompts), `readableBy` (who may read it) and `promptableBy` (who may prompt it). A selector is `*` (any
   agent), `agent:<name>`, `id:<id>` or `profile:<name>`. Agent A reads B only when A's `read` names B **and** B's
   `readableBy` names A; prompts the same. An agent never reads or prompts itself.
-- **Profile**: `{ name, description, modules, peers }`, kept by name. A change applies to every agent of that profile
-  at its next tool call.
+- **Profile**: `{ name, description, default, modules, peers }`, kept by name. A change applies to every agent of that
+  profile at its next tool call.
+- **Default profile**: one profile at most is the default (`default: true`, set with `PUT /api/agents/default`). Every
+  agent created while there is one is given it at once, as its assignment: an agent `terminals` starts after the
+  module started (one there at the start, or found again after a restart, keeps what it has). Changing or clearing
+  the default changes nothing for agents already given it.
 - **Assignment**: the profile an agent (by its id) is given, and its own **overrides** of it (a module's level, a
-  peers list, replacing the profile's). An agent with none has the `defaultProfile` setting's profile, else no rights.
+  peers list, replacing the profile's). An agent with none may do nothing.
 - **Tools**: what an agent sees in its MCP server `argus` (declared in its session when its adapter takes MCP servers
   over ACP, `mcp` of the agent in `terminals`, and this module runs):
   - `argus_endpoints { module? }`: the routes it may call, with their description, mark and request schema;
@@ -59,6 +63,7 @@ curl -s -X PUT -H "Authorization: Bearer $(argus token)" -H 'content-type: appli
 {
   "name": "reviewer",
   "description": "Reads merge requests and usage.",
+  "default": false,
   "modules": { "gitlab": "read", "usage": "read" },
   "peers": { "read": ["profile:builder"], "prompt": [], "readableBy": [], "promptableBy": ["profile:lead"] },
   "createdAt": "2026-11-28T10:00:00.000Z",
@@ -128,7 +133,18 @@ curl -s -H "Authorization: Bearer $(argus token)" 'http://127.0.0.1:7700/api/age
 }
 ```
 
-`GET /api/agents/profiles` lists the profiles; `DELETE /api/agents/profiles/<name>` and
+Make it the profile every new agent is given (`{"profile": null}` stops it):
+
+```sh
+curl -s -X PUT -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"profile":"reviewer"}' http://127.0.0.1:7700/api/agents/default
+```
+
+```json
+{ "profile": "reviewer" }
+```
+
+`GET /api/agents/profiles` lists the profiles (`default` marks the default one); `DELETE /api/agents/profiles/<name>` and
 `DELETE /api/agents/agents/<id>` delete a profile and an agent's own profile (204, or 404 when there is none).
 
 What an agent does with its tools, in its own words: "call `argus_endpoints`" lists what it may reach;
@@ -149,7 +165,7 @@ const refused = (await agents.audit({ agent: 'a1b2c3d4', limit: 50 })).filter((e
 rightsOf(agent: string): Promise<{ profile: string | null; rights: { modules: Record<string, 'none' | 'read' | 'write'>; peers: { read: string[]; prompt: string[]; readableBy: string[]; promptableBy: string[] } } }>
 ```
 
-An agent's profile (its own, else `defaultProfile`, else `null`) and its rights (the profile's, with its overrides).
+An agent's profile (`null` when it was given none) and its rights (the profile's, with its overrides).
 Reads Postgres; rejects with its error.
 
 ```ts
@@ -169,13 +185,11 @@ Not applicable: the module publishes no events. Read the audit with `audit()` or
 ```json
 "modules": {
   "agents": {
-    "settings": { "defaultProfile": "reader", "promptsPerMinute": 6 }
+    "settings": { "promptsPerMinute": 6, "maxResponseBytes": 65536 }
   }
 }
 ```
 
-- `defaultProfile`: the profile of an agent given none. Without it (or when no profile has that name) such an agent
-  may do nothing: the safe default. Set it to a narrow profile when every agent should see a little.
 - `maxResponseBytes`: the most of a route's answer `argus_call` gives (an agent's context is not free).
 - `historyLimit`: the most entries `peer_history` gives at once.
 - `promptsPerMinute`: how many prompts one agent may send others a minute; it keeps two agents from prompting each
@@ -187,7 +201,8 @@ Not applicable: the module publishes no events. Read the audit with `audit()` or
 
 Postgres, schema `agents`, created at the module's start if missing (under an advisory lock):
 
-- `agents.profiles`: `name`, `description`, `rights` (jsonb: `modules`, `peers`), `created_at`, `updated_at`.
+- `agents.profiles`: `name`, `description`, `rights` (jsonb: `modules`, `peers`), `is_default` (true for one at
+  most), `created_at`, `updated_at`.
 - `agents.assignments`: `agent` (its id), `profile`, `overrides` (jsonb), `updated_at`.
 - `agents.audit`: `id`, `at`, `agent`, `agent_name`, `profile`, `tool`, `target`, `allowed`, `status`, `detail`,
   `ms`; indexes on `(agent, at desc)` and `(at)`. Nothing deletes audit rows.
@@ -204,6 +219,9 @@ Everything outlives restarts. The list of routes open to agents is kept in memor
   `allowed: false`. A route that answers 4xx or 5xx is passed on with its status, as an error result.
 - An audit row that cannot be written (Postgres lost) is logged as `an agent tool call could not be audited`; the
   call itself is answered. Routes of this module answer 500 while Postgres is lost.
+- A new agent that cannot be given the default profile (Postgres lost) is logged as `a new agent could not be given
+  the default profile` and has no rights until it is given one; one given it is logged as `a new agent was given the
+  default profile`.
 - Bad input: 400 for a profile name outside `[a-z][a-z0-9_-]{0,63}`, a level other than `none`, `read`, `write`, a
   selector of another form, more than 100 selectors in a list; 404 `AGENTS_NOT_FOUND` for giving an agent a profile
   that does not exist, and for deleting what is not there.

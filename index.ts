@@ -10,6 +10,7 @@ import {
   assignments,
   audit,
   deleteAssignment,
+  defaultProfile,
   deleteProfile,
   prepare,
   profile,
@@ -17,8 +18,10 @@ import {
   putAssignment,
   putProfile,
   record,
+  setDefault,
 } from './db.ts'
 import type { AuditEntry, Profile } from './db.ts'
+import { onNewAgents } from './fresh.ts'
 import { gateway } from './gateway.ts'
 import { mayPrompt, mayRead, merge } from './rights.ts'
 import type { Party, Rights } from './rights.ts'
@@ -28,14 +31,6 @@ const SELECTOR = '^(\\*|agent:.{1,200}|id:.{1,200}|profile:[a-z][a-z0-9_-]{0,63}
 
 export const settings = Type.Object(
   {
-    defaultProfile: Type.Optional(
-      Type.String({
-        pattern: NAME,
-        description:
-          'The profile of an agent that was given none. Without it (and without one that exists by that name), such an agent may do nothing.',
-        examples: ['reader'],
-      }),
-    ),
     maxResponseBytes: Type.Integer({
       minimum: 1024,
       maximum: 4 << 20,
@@ -94,6 +89,7 @@ const ModulesSchema = Type.Record(Type.String({ pattern: '^(\\*|[a-z][a-z0-9-]*)
 const profileExample = {
   name: 'reviewer',
   description: 'Reads merge requests and usage; reads the builders; prompts no one.',
+  default: false,
   modules: { gitlab: 'read', usage: 'read' },
   peers: { read: ['profile:builder'], prompt: [], readableBy: [], promptableBy: ['profile:lead'] },
   createdAt: '2026-11-28T10:00:00.000Z',
@@ -104,6 +100,7 @@ const ProfileSchema = Type.Object(
   {
     name: Type.String(),
     description: Type.String(),
+    default: Type.Boolean({ description: 'Every agent created while it is so is given this profile.' }),
     modules: ModulesSchema,
     peers: PeersSchema,
     createdAt: Type.String(),
@@ -149,8 +146,8 @@ const AgentRow = Type.Object(
     name: Nullable(Type.String({ description: 'null for an agent terminals no longer has.' })),
     state: Type.String({ description: "terminals' state of the agent, or gone." }),
     mcp: Type.Boolean({ description: "Its adapter takes MCP servers over ACP: it can be given Argus's tools." }),
-    profile: Nullable(Type.String({ description: 'Its profile: its own, else defaultProfile; null: none.' })),
-    assigned: Type.Boolean({ description: 'It was given a profile of its own.' }),
+    profile: Nullable(Type.String({ description: 'Its profile; null: none, so it may do nothing.' })),
+    assigned: Type.Boolean({ description: 'It was given a profile (by hand, or the default one when it was made).' }),
     overrides: OverridesSchema,
   },
   {
@@ -242,7 +239,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
 
   const profileOf = async (id: string) => {
     const given = await assignment(app.pg, id)
-    const name = given?.profile ?? config.defaultProfile ?? null
+    const name = given?.profile ?? null
     const found = name === null ? null : await profile(app.pg, name)
     return { name: found === null ? null : name, assigned: given !== null, overrides: given?.overrides ?? {}, found }
   }
@@ -293,8 +290,23 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     catalogMs: config.catalogSeconds * 1000,
   })
   const stop = terminals.agents.serveMcp((call) => tools.serve(call))
+
+  // Every agent created from now on is given the default profile, if there is one, at once. The agents there are
+  // when the module starts, and those terminals finds again after a restart, are old ones: they keep what they have.
+  const watch = onNewAgents(terminals.agents, async (id) => {
+    try {
+      if ((await assignment(app.pg, id)) !== null) return
+      const name = await defaultProfile(app.pg)
+      if (name === null) return
+      await putAssignment(app.pg, id, name, {})
+      app.log.info({ agent: id, profile: name }, 'a new agent was given the default profile')
+    } catch (err) {
+      app.log.warn({ err, agent: id }, 'a new agent could not be given the default profile')
+    }
+  })
   app.addHook('onClose', async () => {
     stop()
+    await watch.stop()
     await tools.close()
   })
 
@@ -331,15 +343,38 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       }),
   )
 
+  // PUT /api/agents/default
+  app.put(
+    '/default',
+    {
+      schema: {
+        description:
+          'Sets the default profile: every agent created from now on is given it at once (the agents there already keep theirs). null: none, so a new agent has no rights until it is given a profile.',
+        body: Type.Object(
+          { profile: Nullable(Type.String({ pattern: NAME })) },
+          { additionalProperties: false, examples: [{ profile: 'reader' }, { profile: null }] },
+        ),
+        response: {
+          200: Type.Object({ profile: Nullable(Type.String()) }, { examples: [{ profile: 'reader' }] }),
+          404: Refusal,
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!(await setDefault(app.pg, request.body.profile)))
+        return reply.code(404).send(notFound(`no profile "${String(request.body.profile)}"`))
+      return reply.send({ profile: request.body.profile })
+    },
+  )
+
   // DELETE /api/agents/profiles/:name
   app.delete(
     '/profiles/:name',
     {
       schema: {
-        description:
-          'Deletes a profile. The agents given it then have defaultProfile, else no rights, until they are given another.',
+        description: 'Deletes a profile. The agents given it then have no rights until they are given another.',
         params: NameParams,
-        response: { 204: Type.Null({ description: 'Deleted.' }), 404: Refusal },
+        response: { 204: Type.Null({ description: 'Deleted.', examples: [null] }), 404: Refusal },
       },
     },
     async (request, reply) => {
@@ -356,7 +391,28 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       schema: {
         description:
           "Every agent terminals runs, and every agent given a profile, with its profile, whether it was given one of its own, its overrides, and whether its adapter can take Argus's tools (mcp).",
-        response: { 200: Type.Object({ agents: Type.Array(AgentRow) }) },
+        response: {
+          200: Type.Object(
+            { agents: Type.Array(AgentRow) },
+            {
+              examples: [
+                {
+                  agents: [
+                    {
+                      id: 'a1b2c3d4',
+                      name: 'billing refactor',
+                      state: 'live',
+                      mcp: true,
+                      profile: 'reviewer',
+                      assigned: true,
+                      overrides: {},
+                    },
+                  ],
+                },
+              ],
+            },
+          ),
+        },
       },
     },
     async () => {
@@ -425,9 +481,9 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     '/agents/:agent',
     {
       schema: {
-        description: "Takes an agent's own profile away: it has defaultProfile, else no rights.",
+        description: "Takes an agent's profile away: it has no rights until it is given another.",
         params: AgentParams,
-        response: { 204: Type.Null({ description: 'Taken away.' }), 404: Refusal },
+        response: { 204: Type.Null({ description: 'Taken away.', examples: [null] }), 404: Refusal },
       },
     },
     async (request, reply) => {
@@ -514,7 +570,31 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
         description:
           "Every tool call agents made, newest first: which agent, which tool, on what, whether its rights let it, and the called route's status.",
         querystring: AuditParams,
-        response: { 200: Type.Object({ entries: Type.Array(AuditSchema) }) },
+        response: {
+          200: Type.Object(
+            { entries: Type.Array(AuditSchema) },
+            {
+              examples: [
+                {
+                  entries: [
+                    {
+                      at: '2026-11-28T10:05:00.000Z',
+                      agent: 'a1b2c3d4',
+                      agentName: 'billing refactor',
+                      profile: 'reviewer',
+                      tool: 'argus_call',
+                      target: 'GET /api/gitlab/mrs',
+                      allowed: true,
+                      status: 200,
+                      detail: null,
+                      ms: 41,
+                    },
+                  ],
+                },
+              ],
+            },
+          ),
+        },
       },
     },
     (request) => audit(app.pg, request.query).then((entries) => ({ entries })),

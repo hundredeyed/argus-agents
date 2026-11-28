@@ -82,7 +82,11 @@ async function start() {
   })
   apps.push(app)
   const names = { lead: `lead-${suffix}`, builder: `builder-${suffix}` }
+  // The database may be the operator's: their default profile is put back after the test.
+  const before = await app.pg.query<{ name: string }>('select name from agents.profiles where is_default')
+  const theirs = before.rows[0]?.name ?? null
   cleanup.push(async () => {
+    await app.pg.query('update agents.profiles set is_default = coalesce(name = $1, false)', [theirs])
     await app.pg.query('delete from agents.profiles where name = any($1)', [Object.values(names)])
     await app.pg.query('delete from agents.assignments where agent = any($1)', [Object.values(ids)])
     await app.pg.query('delete from agents.audit where agent = any($1)', [Object.values(ids)])
@@ -155,6 +159,27 @@ test('profiles are made, listed, given to agents, and what an agent may do is an
   assert.deepEqual(rights.routes, [], 'usage does not run in this server: no route to reach')
   const theirs = (await get(app, `/api/agents/agents/${ids.builder}/rights`)).json()
   assert.deepEqual(theirs.canRead, [])
+
+  // The default profile: one at most, set and cleared by hand.
+  assert.equal((await send(app, 'PUT', '/default', { profile: 'no-such-profile' })).statusCode, 404)
+  const set = await send(app, 'PUT', '/default', { profile: names.builder })
+  assert.deepEqual(set.json(), { profile: names.builder })
+  const marked = (await get(app, '/api/agents/profiles')).json().profiles as { name: string; default: boolean }[]
+  assert.deepEqual(
+    marked.filter((p) => p.default).map((p) => p.name),
+    [names.builder],
+  )
+  await send(app, 'PUT', '/default', { profile: names.lead })
+  const moved = (await get(app, '/api/agents/profiles')).json().profiles as { name: string; default: boolean }[]
+  assert.deepEqual(
+    moved.filter((p) => p.default).map((p) => p.name),
+    [names.lead],
+  )
+  assert.deepEqual((await send(app, 'PUT', '/default', { profile: null })).json(), { profile: null })
+  assert.equal(
+    ((await get(app, '/api/agents/profiles')).json().profiles as { default: boolean }[]).some((p) => p.default),
+    false,
+  )
 
   assert.equal((await send(app, 'DELETE', `/agents/${ids.builder}`)).statusCode, 204)
   assert.equal((await send(app, 'DELETE', `/agents/${ids.builder}`)).statusCode, 404)

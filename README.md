@@ -1,7 +1,7 @@
 # argus-agents
 
 The `agents` module of [Argus](https://github.com/hundredeyed/argus), a tiny server for AI, built like vim. Version
-0.1.0; it works with Argus ^0.2.2 and needs Postgres and [terminals](https://github.com/hundredeyed/argus-terminals)
+0.2.0; it works with Argus ^0.2.2 and needs Postgres and [terminals](https://github.com/hundredeyed/argus-terminals)
 ^0.2.5.
 
 What AI agents may do in Argus. Profiles of rights (a level, `none`, `read` or `write`, on each module, and rights
@@ -20,7 +20,7 @@ argus restart
 ```
 
 Postgres must be enabled. Then make a profile (`PUT /api/agents/profiles/<name>`) and give it to an agent
-(`PUT /api/agents/agents/<id>`); its sessions opened from then on have the tools. `argus skill agents` describes every
+(`PUT /api/agents/agents/<id>`), or make it the default one (`PUT /api/agents/default`), which every agent created from then on is given; an agent's sessions opened while the module runs have the tools. `argus skill agents` describes every
 endpoint; [MODULE.md](MODULE.md) describes the module in full.
 
 ## Develop

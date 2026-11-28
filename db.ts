@@ -37,6 +37,11 @@ export async function prepare(pg: Pg): Promise<void> {
       detail text,
       ms integer not null
     )`)
+    // The profile every new agent is given: one at most.
+    await client.query('alter table agents.profiles add column if not exists is_default boolean not null default false')
+    await client.query(
+      'create unique index if not exists profiles_default on agents.profiles (is_default) where is_default',
+    )
     await client.query('create index if not exists audit_agent on agents.audit (agent, at desc)')
     await client.query('create index if not exists audit_at on agents.audit (at)')
   })
@@ -45,6 +50,8 @@ export async function prepare(pg: Pg): Promise<void> {
 export interface Profile extends Rights {
   name: string
   description: string
+  // Every agent created while it is so is given this profile.
+  default: boolean
   createdAt: string
   updatedAt: string
 }
@@ -62,6 +69,7 @@ interface ProfileRow {
   name: string
   description: string
   rights: Rights
+  is_default: boolean
   created_at: Date
   updated_at: Date
 }
@@ -69,6 +77,7 @@ interface ProfileRow {
 const toProfile = (row: ProfileRow): Profile => ({
   name: row.name,
   description: row.description,
+  default: row.is_default,
   modules: row.rights.modules,
   peers: row.rights.peers,
   createdAt: row.created_at.toISOString(),
@@ -96,6 +105,22 @@ export async function putProfile(pg: Pg, name: string, description: string, righ
   const [row] = rows
   if (row === undefined) throw new Error('the insert returned no row')
   return toProfile(row)
+}
+
+/** Makes a profile the default one (null: none), the one before no longer. False when there is no such profile. */
+export async function setDefault(pg: Pg, name: string | null): Promise<boolean> {
+  return pg.transact(async (client) => {
+    await client.query('update agents.profiles set is_default = false where is_default')
+    if (name === null) return true
+    const { rowCount } = await client.query('update agents.profiles set is_default = true where name = $1', [name])
+    return (rowCount ?? 0) > 0
+  })
+}
+
+/** The default profile's name, or null. */
+export async function defaultProfile(pg: Pg): Promise<string | null> {
+  const { rows } = await pg.query<{ name: string }>('select name from agents.profiles where is_default')
+  return rows[0]?.name ?? null
 }
 
 export async function deleteProfile(pg: Pg, name: string): Promise<boolean> {
