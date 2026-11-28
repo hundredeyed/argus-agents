@@ -1,0 +1,530 @@
+// AI agents' access to Argus: profiles of rights (a level on each module, and rights towards other agents, both sides
+// needing to agree), which profile each agent has, an audit of everything agents did, and the tools that give agents
+// that access over MCP-over-ACP (served through the terminals module, so a remote agent needs no network path to
+// Argus and never holds its token). None of this module's routes is open to agents: an agent cannot change its rights.
+import { Type, type Static, type TSchema } from '@fastify/type-provider-typebox'
+import type { ArgusModule } from 'argus'
+
+import {
+  assignment,
+  assignments,
+  audit,
+  deleteAssignment,
+  deleteProfile,
+  prepare,
+  profile,
+  profiles,
+  putAssignment,
+  putProfile,
+  record,
+} from './db.ts'
+import type { AuditEntry, Profile } from './db.ts'
+import { gateway } from './gateway.ts'
+import { mayPrompt, mayRead, merge } from './rights.ts'
+import type { Party, Rights } from './rights.ts'
+
+const NAME = '^[a-z][a-z0-9_-]{0,63}$'
+const SELECTOR = '^(\\*|agent:.{1,200}|id:.{1,200}|profile:[a-z][a-z0-9_-]{0,63})$'
+
+export const settings = Type.Object(
+  {
+    defaultProfile: Type.Optional(
+      Type.String({
+        pattern: NAME,
+        description:
+          'The profile of an agent that was given none. Without it (and without one that exists by that name), such an agent may do nothing.',
+        examples: ['reader'],
+      }),
+    ),
+    maxResponseBytes: Type.Integer({
+      minimum: 1024,
+      maximum: 4 << 20,
+      default: 64 << 10,
+      description: "The most of a route's answer argus_call gives an agent, in characters; past it the answer is cut.",
+    }),
+    historyLimit: Type.Integer({
+      minimum: 1,
+      maximum: 10_000,
+      default: 200,
+      description: "The most entries of another agent's conversation peer_history gives in one call.",
+    }),
+    promptsPerMinute: Type.Integer({
+      minimum: 1,
+      maximum: 600,
+      default: 6,
+      description: 'How many prompts one agent may send other agents a minute (peer_prompt), against loops of agents.',
+    }),
+    catalogSeconds: Type.Integer({
+      minimum: 1,
+      maximum: 3600,
+      default: 30,
+      description:
+        "How long the list of the routes open to agents (the modules' schema.agent) is kept before it is read again.",
+    }),
+  },
+  { additionalProperties: false },
+)
+
+type Settings = Static<typeof settings>
+
+const Nullable = <T extends TSchema>(schema: T) => Type.Union([schema, Type.Null()])
+const Level = Type.Union([Type.Literal('none'), Type.Literal('read'), Type.Literal('write')])
+const Selectors = (description: string) =>
+  Type.Array(Type.String({ pattern: SELECTOR }), { maxItems: 100, default: [], description })
+
+const PeersSchema = Type.Object(
+  {
+    read: Selectors('Whose conversations this agent may read (peer_history).'),
+    prompt: Selectors('Whom this agent may send prompts (peer_prompt).'),
+    readableBy: Selectors("Who may read this agent's conversation."),
+    promptableBy: Selectors('Who may send this agent prompts.'),
+  },
+  {
+    additionalProperties: false,
+    description:
+      'Selectors: * (any agent), agent:<name>, id:<id>, profile:<name>. A reads B only when A.read names B and B.readableBy names A; the same for prompts. Never itself.',
+  },
+)
+
+const ModulesSchema = Type.Record(Type.String({ pattern: '^(\\*|[a-z][a-z0-9-]*)$' }), Level, {
+  description:
+    "A level on each module by its name; * for every module not named; absent: none. read reaches the module's routes marked schema.agent read; write reaches those marked read or write.",
+})
+
+const profileExample = {
+  name: 'reviewer',
+  description: 'Reads merge requests and usage; reads the builders; prompts no one.',
+  modules: { gitlab: 'read', usage: 'read' },
+  peers: { read: ['profile:builder'], prompt: [], readableBy: [], promptableBy: ['profile:lead'] },
+  createdAt: '2026-11-28T10:00:00.000Z',
+  updatedAt: '2026-11-28T10:00:00.000Z',
+}
+
+const ProfileSchema = Type.Object(
+  {
+    name: Type.String(),
+    description: Type.String(),
+    modules: ModulesSchema,
+    peers: PeersSchema,
+    createdAt: Type.String(),
+    updatedAt: Type.String(),
+  },
+  { examples: [profileExample] },
+)
+
+const ProfileBody = Type.Object(
+  {
+    description: Type.String({ maxLength: 500, default: '' }),
+    modules: ModulesSchema,
+    peers: Type.Optional(PeersSchema),
+  },
+  {
+    additionalProperties: false,
+    examples: [
+      {
+        description: 'Reads merge requests and usage; reads the builders; prompts no one.',
+        modules: { gitlab: 'read', usage: 'read' },
+        peers: { read: ['profile:builder'], prompt: [], readableBy: [], promptableBy: ['profile:lead'] },
+      },
+    ],
+  },
+)
+
+const OverridesSchema = Type.Object(
+  { modules: Type.Optional(ModulesSchema), peers: Type.Optional(Type.Partial(PeersSchema)) },
+  {
+    additionalProperties: false,
+    description: "This agent's own changes to its profile: a module's level, a peers list.",
+  },
+)
+
+const AssignmentBody = Type.Object(
+  { profile: Type.String({ pattern: NAME }), overrides: Type.Optional(OverridesSchema) },
+  { additionalProperties: false, examples: [{ profile: 'reviewer', overrides: { modules: { notes: 'write' } } }] },
+)
+
+const AgentRow = Type.Object(
+  {
+    id: Type.String(),
+    name: Nullable(Type.String({ description: 'null for an agent terminals no longer has.' })),
+    state: Type.String({ description: "terminals' state of the agent, or gone." }),
+    mcp: Type.Boolean({ description: "Its adapter takes MCP servers over ACP: it can be given Argus's tools." }),
+    profile: Nullable(Type.String({ description: 'Its profile: its own, else defaultProfile; null: none.' })),
+    assigned: Type.Boolean({ description: 'It was given a profile of its own.' }),
+    overrides: OverridesSchema,
+  },
+  {
+    examples: [
+      {
+        id: 'a1b2c3d4',
+        name: 'billing refactor',
+        state: 'live',
+        mcp: true,
+        profile: 'reviewer',
+        assigned: true,
+        overrides: {},
+      },
+    ],
+  },
+)
+
+const Refusal = Type.Object(
+  { statusCode: Type.Integer(), code: Type.String(), error: Type.String(), message: Type.String() },
+  { examples: [{ statusCode: 404, code: 'AGENTS_NOT_FOUND', error: 'Not Found', message: 'no profile "reviewer"' }] },
+)
+const notFound = (message: string) => ({ statusCode: 404, code: 'AGENTS_NOT_FOUND', error: 'Not Found', message })
+
+const NameParams = Type.Object({ name: Type.String({ pattern: NAME }) }, { additionalProperties: false })
+const AgentParams = Type.Object(
+  { agent: Type.String({ minLength: 1, maxLength: 200 }) },
+  { additionalProperties: false },
+)
+
+const AuditSchema = Type.Object(
+  {
+    at: Type.String(),
+    agent: Type.String(),
+    agentName: Nullable(Type.String()),
+    profile: Nullable(Type.String()),
+    tool: Type.String({ description: 'argus_endpoints, argus_call, peers_list, peer_history, peer_prompt.' }),
+    target: Nullable(
+      Type.String({ description: 'The route (method and path), the agent, or the module it was about.' }),
+    ),
+    allowed: Type.Boolean({ description: 'Its rights let it; false: refused.' }),
+    status: Nullable(Type.Integer({ description: "The called route's status." })),
+    detail: Nullable(Type.String()),
+    ms: Type.Integer(),
+  },
+  {
+    examples: [
+      {
+        at: '2026-11-28T10:05:00.000Z',
+        agent: 'a1b2c3d4',
+        agentName: 'billing refactor',
+        profile: 'reviewer',
+        tool: 'argus_call',
+        target: 'GET /api/gitlab/mrs',
+        allowed: true,
+        status: 200,
+        detail: null,
+        ms: 41,
+      },
+    ],
+  },
+)
+
+const AuditParams = Type.Object(
+  {
+    agent: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+    tool: Type.Optional(Type.String({ minLength: 1, maxLength: 50 })),
+    since: Type.Optional(Type.String({ format: 'date-time' })),
+    limit: Type.Integer({ minimum: 1, maximum: 5000, default: 200 }),
+  },
+  { additionalProperties: false },
+)
+
+export interface AgentsApi {
+  // An agent's profile and rights (its profile's, with its overrides), by its id.
+  rightsOf(agent: string): Promise<{ profile: string | null; rights: Rights }>
+  profiles(): Promise<Profile[]>
+  audit(query?: { agent?: string; tool?: string; since?: string; limit?: number }): Promise<AuditEntry[]>
+}
+
+declare module 'argus' {
+  interface ArgusModules {
+    agents: AgentsApi
+  }
+}
+
+const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
+  await prepare(app.pg)
+  const { terminals } = app.modules
+
+  const profileOf = async (id: string) => {
+    const given = await assignment(app.pg, id)
+    const name = given?.profile ?? config.defaultProfile ?? null
+    const found = name === null ? null : await profile(app.pg, name)
+    return { name: found === null ? null : name, assigned: given !== null, overrides: given?.overrides ?? {}, found }
+  }
+  const rightsOf = async (id: string) => {
+    const { name, found, overrides } = await profileOf(id)
+    return { profile: name, rights: merge(found, overrides) }
+  }
+  const partyOf = async (view: { id: string; name: string }): Promise<Party> => {
+    const { profile: name, rights } = await rightsOf(view.id)
+    return { who: { id: view.id, name: view.name, profile: name }, rights }
+  }
+
+  const tools = gateway({
+    inject: async ({ method, url, payload }) => {
+      const answer = await app.argus.inject({
+        method,
+        url,
+        ...(payload !== undefined && {
+          payload: JSON.stringify(payload),
+          headers: { 'content-type': 'application/json' },
+        }),
+      })
+      return { statusCode: answer.statusCode, headers: answer.headers, body: answer.body }
+    },
+    agents: () => terminals.agents.list(),
+    conversation: async (id, from) => (await terminals.agents.get(id, from)).entries,
+    party: partyOf,
+    audit: async ({ party, tool, target, allowed, status, detail, ms }) => {
+      try {
+        await record(app.pg, {
+          agent: party.who.id,
+          agentName: party.who.name,
+          profile: party.who.profile,
+          tool,
+          target,
+          allowed,
+          status,
+          detail,
+          ms,
+        })
+      } catch (err) {
+        app.log.warn({ err, agent: party.who.id, tool }, 'an agent tool call could not be audited')
+      }
+    },
+    maxResponseBytes: config.maxResponseBytes,
+    historyLimit: config.historyLimit,
+    promptsPerMinute: config.promptsPerMinute,
+    catalogMs: config.catalogSeconds * 1000,
+  })
+  const stop = terminals.agents.serveMcp((call) => tools.serve(call))
+  app.addHook('onClose', async () => {
+    stop()
+    await tools.close()
+  })
+
+  // GET /api/agents/profiles
+  app.get(
+    '/profiles',
+    {
+      schema: {
+        description: 'The profiles of rights agents can be given, by name.',
+        response: {
+          200: Type.Object({ profiles: Type.Array(ProfileSchema) }, { examples: [{ profiles: [profileExample] }] }),
+        },
+      },
+    },
+    () => profiles(app.pg).then((found) => ({ profiles: found })),
+  )
+
+  // PUT /api/agents/profiles/:name
+  app.put(
+    '/profiles/:name',
+    {
+      schema: {
+        description:
+          'Makes or replaces a profile: a level on each module, and its rights towards other agents. Every agent of that profile has the new rights at its next tool call.',
+        params: NameParams,
+        body: ProfileBody,
+        response: { 200: ProfileSchema },
+      },
+    },
+    (request) =>
+      putProfile(app.pg, request.params.name, request.body.description, {
+        modules: request.body.modules,
+        peers: request.body.peers ?? { read: [], prompt: [], readableBy: [], promptableBy: [] },
+      }),
+  )
+
+  // DELETE /api/agents/profiles/:name
+  app.delete(
+    '/profiles/:name',
+    {
+      schema: {
+        description:
+          'Deletes a profile. The agents given it then have defaultProfile, else no rights, until they are given another.',
+        params: NameParams,
+        response: { 204: Type.Null({ description: 'Deleted.' }), 404: Refusal },
+      },
+    },
+    async (request, reply) => {
+      if (!(await deleteProfile(app.pg, request.params.name)))
+        return reply.code(404).send(notFound(`no profile "${request.params.name}"`))
+      return reply.code(204).send(null)
+    },
+  )
+
+  // GET /api/agents/agents
+  app.get(
+    '/agents',
+    {
+      schema: {
+        description:
+          "Every agent terminals runs, and every agent given a profile, with its profile, whether it was given one of its own, its overrides, and whether its adapter can take Argus's tools (mcp).",
+        response: { 200: Type.Object({ agents: Type.Array(AgentRow) }) },
+      },
+    },
+    async () => {
+      const live = terminals.agents.list()
+      const given = await assignments(app.pg)
+      const rows = []
+      for (const view of live) {
+        const { name, assigned, overrides } = await profileOf(view.id)
+        rows.push({
+          id: view.id,
+          name: view.name,
+          state: view.state,
+          mcp: view.mcp,
+          profile: name,
+          assigned,
+          overrides,
+        })
+      }
+      for (const a of given) {
+        if (live.some((v) => v.id === a.agent)) continue
+        rows.push({
+          id: a.agent,
+          name: null,
+          state: 'gone',
+          mcp: false,
+          profile: a.profile,
+          assigned: true,
+          overrides: a.overrides,
+        })
+      }
+      return { agents: rows }
+    },
+  )
+
+  // PUT /api/agents/agents/:agent
+  app.put(
+    '/agents/:agent',
+    {
+      schema: {
+        description:
+          "Gives an agent (by its id) a profile, and its own overrides of it. It has the new rights at its next tool call; Argus's tools reach it from a session opened while this module runs.",
+        params: AgentParams,
+        body: AssignmentBody,
+        response: {
+          200: Type.Object(
+            { agent: Type.String(), profile: Type.String(), overrides: OverridesSchema, updatedAt: Type.String() },
+            {
+              examples: [
+                { agent: 'a1b2c3d4', profile: 'reviewer', overrides: {}, updatedAt: '2026-11-28T10:01:00.000Z' },
+              ],
+            },
+          ),
+          404: Refusal,
+        },
+      },
+    },
+    async (request, reply) => {
+      if ((await profile(app.pg, request.body.profile)) === null)
+        return reply.code(404).send(notFound(`no profile "${request.body.profile}"`))
+      return putAssignment(app.pg, request.params.agent, request.body.profile, request.body.overrides ?? {})
+    },
+  )
+
+  // DELETE /api/agents/agents/:agent
+  app.delete(
+    '/agents/:agent',
+    {
+      schema: {
+        description: "Takes an agent's own profile away: it has defaultProfile, else no rights.",
+        params: AgentParams,
+        response: { 204: Type.Null({ description: 'Taken away.' }), 404: Refusal },
+      },
+    },
+    async (request, reply) => {
+      if (!(await deleteAssignment(app.pg, request.params.agent)))
+        return reply.code(404).send(notFound(`agent "${request.params.agent}" has no profile of its own`))
+      return reply.code(204).send(null)
+    },
+  )
+
+  // What an agent may do now, for GET /agents/:agent/rights.
+  const rightsView = async (agentId: string) => {
+    const id = agentId
+    const view = terminals.agents.list().find((a) => a.id === id)
+    const me = await partyOf({ id, name: view?.name ?? id })
+    const routes = (await tools.reachable(me.rights)).map((r) => ({
+      method: r.method,
+      path: r.url,
+      agent: r.agent,
+      description: r.description,
+    }))
+    const canRead: string[] = []
+    const canPrompt: string[] = []
+    for (const other of terminals.agents.list()) {
+      const party = await partyOf(other)
+      if (mayRead(me, party)) canRead.push(other.id)
+      if (mayPrompt(me, party)) canPrompt.push(other.id)
+    }
+    return { agent: id, profile: me.who.profile, ...me.rights, routes, canRead, canPrompt }
+  }
+
+  // GET /api/agents/agents/:agent/rights
+  app.get(
+    '/agents/:agent/rights',
+    {
+      schema: {
+        description:
+          'What an agent may do now: its profile, its rights (with its overrides), every route it may call, and the agents it may read and prompt (both sides agreeing).',
+        params: AgentParams,
+        response: {
+          200: Type.Object(
+            {
+              agent: Type.String(),
+              profile: Nullable(Type.String()),
+              modules: ModulesSchema,
+              peers: PeersSchema,
+              routes: Type.Array(
+                Type.Object({
+                  method: Type.String(),
+                  path: Type.String(),
+                  agent: Type.String(),
+                  description: Type.String(),
+                }),
+              ),
+              canRead: Type.Array(Type.String({ description: 'Agent ids.' })),
+              canPrompt: Type.Array(Type.String()),
+            },
+            {
+              examples: [
+                {
+                  agent: 'a1b2c3d4',
+                  profile: 'reviewer',
+                  modules: { gitlab: 'read' },
+                  peers: { read: ['profile:builder'], prompt: [], readableBy: [], promptableBy: [] },
+                  routes: [
+                    { method: 'GET', path: '/api/gitlab/mrs', agent: 'read', description: 'The merge requests...' },
+                  ],
+                  canRead: ['e5f6a7b8'],
+                  canPrompt: [],
+                },
+              ],
+            },
+          ),
+        },
+      },
+    },
+    (request) => rightsView(request.params.agent),
+  )
+
+  // GET /api/agents/audit
+  app.get(
+    '/audit',
+    {
+      schema: {
+        description:
+          "Every tool call agents made, newest first: which agent, which tool, on what, whether its rights let it, and the called route's status.",
+        querystring: AuditParams,
+        response: { 200: Type.Object({ entries: Type.Array(AuditSchema) }) },
+      },
+    },
+    (request) => audit(app.pg, request.query).then((entries) => ({ entries })),
+  )
+
+  return {
+    rightsOf,
+    profiles: () => profiles(app.pg),
+    audit: (query = {}) => audit(app.pg, { ...query, limit: Math.min(query.limit ?? 200, 5000) }),
+  }
+}
+
+export default agentsModule

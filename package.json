@@ -1,0 +1,36 @@
+{
+  "name": "argus-agents",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI agents' access to Argus: profiles of rights on modules and on other agents, an audit, and the tools that give agents that access over MCP-over-ACP.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hundredeyed/argus-agents"
+  },
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "check": "../../node_modules/.bin/tsc --noEmit -p .",
+    "lint": "../../node_modules/.bin/oxlint --deny-warnings --tsconfig tsconfig.json .",
+    "fmt": "../../node_modules/.bin/oxfmt -c ../../.oxfmtrc.json .",
+    "verify": "npm run fmt -- --check && npm run lint && npm run check"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.0",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "zod": "^4.6.7"
+  },
+  "argus": {
+    "name": "agents",
+    "core": "^0.2.2",
+    "updated": "2026-11-28",
+    "needs": {
+      "modules": {
+        "terminals": "^0.2.5"
+      },
+      "stores": [
+        "postgres"
+      ]
+    }
+  }
+}

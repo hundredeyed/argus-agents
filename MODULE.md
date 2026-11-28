@@ -1,0 +1,231 @@
+## Purpose
+
+`agents` decides what AI agents may do in Argus, and gives them the means. The operator writes profiles of rights
+(a level on each module, and rights towards other agents) and gives each agent one; the module then gives every ACP
+agent of the `terminals` module a set of MCP tools, over its own ACP connection (MCP-over-ACP): the Argus routes its
+profile reaches, and the other agents it may read or prompt. Every tool call is checked and kept in an audit. An
+agent never holds the Argus token, and an agent on another machine or in a VM needs no network path to Argus.
+
+## Problem
+
+Agents working side by side need things from Argus (a merge request's state, the usage of a subscription, a workspace
+started) and from each other (what the other agent did, a task handed over). Giving them the Argus token gives them
+everything: every module, every route, every other agent, and the files of the server. Without this module each agent
+would either get that token or nothing, and nobody would know afterwards what an agent did.
+
+## Concepts
+
+- **Level**: what a profile gives an agent on a module: `none`, `read` or `write`. A route reaches agents only if its
+  module marks it with `schema.agent` (core 0.2.1): `read` reaches the routes marked `read`; `write` reaches those
+  marked `read` or `write`; an unmarked route reaches no agent at any level. `*` gives a level to every module not
+  named; a module not named and no `*`: `none`.
+- **Peers**: four lists of selectors in a profile: `read` (whose conversations the agent may read), `prompt` (whom it
+  may send prompts), `readableBy` (who may read it) and `promptableBy` (who may prompt it). A selector is `*` (any
+  agent), `agent:<name>`, `id:<id>` or `profile:<name>`. Agent A reads B only when A's `read` names B **and** B's
+  `readableBy` names A; prompts the same. An agent never reads or prompts itself.
+- **Profile**: `{ name, description, modules, peers }`, kept by name. A change applies to every agent of that profile
+  at its next tool call.
+- **Assignment**: the profile an agent (by its id) is given, and its own **overrides** of it (a module's level, a
+  peers list, replacing the profile's). An agent with none has the `defaultProfile` setting's profile, else no rights.
+- **Tools**: what an agent sees in its MCP server `argus` (declared in its session when its adapter takes MCP servers
+  over ACP, `mcp` of the agent in `terminals`, and this module runs):
+  - `argus_endpoints { module? }`: the routes it may call, with their description, mark and request schema;
+  - `argus_call { method, path, query?, body? }`: calls one of them, inside the server, as the operator; answers the
+    route's status and body (JSON parsed, text as text, anything else named only), cut at `maxResponseBytes`;
+  - `peers_list {}`: the other agents it may read or prompt;
+  - `peer_history { agent, from?, limit? }`: another agent's conversation from entry `from` (words, tool calls by
+    title and state, turn ends), at most `historyLimit` entries;
+  - `peer_prompt { agent, text }`: sends another agent a prompt, prefixed `[from agent "<name>" (<id>)]`, at most
+    `promptsPerMinute` a minute per sender. A busy agent takes it into its turn when its adapter steers, else
+    `terminals` refuses it (409), which the tool says.
+
+  `agent` is an agent's id or its exact name. A refusal is a tool result with `isError` and a reason, not an MCP error.
+
+- **Audit**: one row per tool call: when, which agent (id, name, profile), which tool, on what (`METHOD path`, an
+  agent, a module), whether its rights let it, the called route's status, and how long it took.
+
+## Examples
+
+Make a profile that reads merge requests and usage, may read agents of the profile `builder`, and may be prompted by
+agents of the profile `lead`:
+
+```sh
+curl -s -X PUT -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"description":"Reads merge requests and usage.","modules":{"gitlab":"read","usage":"read"},"peers":{"read":["profile:builder"],"prompt":[],"readableBy":[],"promptableBy":["profile:lead"]}}' \
+  http://127.0.0.1:7700/api/agents/profiles/reviewer
+```
+
+```json
+{
+  "name": "reviewer",
+  "description": "Reads merge requests and usage.",
+  "modules": { "gitlab": "read", "usage": "read" },
+  "peers": { "read": ["profile:builder"], "prompt": [], "readableBy": [], "promptableBy": ["profile:lead"] },
+  "createdAt": "2026-11-28T10:00:00.000Z",
+  "updatedAt": "2026-11-28T10:00:00.000Z"
+}
+```
+
+Give an agent that profile, with `write` on `notes` on top:
+
+```sh
+curl -s -X PUT -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"profile":"reviewer","overrides":{"modules":{"notes":"write"}}}' \
+  http://127.0.0.1:7700/api/agents/agents/a1b2c3d4
+```
+
+```json
+{ "agent": "a1b2c3d4", "profile": "reviewer", "overrides": { "modules": { "notes": "write" } }, "updatedAt": "2026-11-28T10:01:00.000Z" }
+```
+
+What it may do now:
+
+```sh
+curl -s -H "Authorization: Bearer $(argus token)" http://127.0.0.1:7700/api/agents/agents/a1b2c3d4/rights
+```
+
+```json
+{
+  "agent": "a1b2c3d4",
+  "profile": "reviewer",
+  "modules": { "gitlab": "read", "usage": "read", "notes": "write" },
+  "peers": { "read": ["profile:builder"], "prompt": [], "readableBy": [], "promptableBy": ["profile:lead"] },
+  "routes": [
+    { "method": "GET", "path": "/api/gitlab/mrs", "agent": "read", "description": "The merge requests of glab's login..." },
+    { "method": "POST", "path": "/api/notes/", "agent": "write", "description": "Adds a note..." }
+  ],
+  "canRead": ["e5f6a7b8"],
+  "canPrompt": []
+}
+```
+
+(`routes` shortened.) Every agent, its profile and whether it can take the tools:
+
+```sh
+curl -s -H "Authorization: Bearer $(argus token)" http://127.0.0.1:7700/api/agents/agents
+```
+
+```json
+{
+  "agents": [
+    { "id": "a1b2c3d4", "name": "billing refactor", "state": "live", "mcp": true, "profile": "reviewer", "assigned": true, "overrides": { "modules": { "notes": "write" } } }
+  ]
+}
+```
+
+What agents did:
+
+```sh
+curl -s -H "Authorization: Bearer $(argus token)" 'http://127.0.0.1:7700/api/agents/audit?agent=a1b2c3d4&limit=2'
+```
+
+```json
+{
+  "entries": [
+    { "at": "2026-11-28T10:05:00.000Z", "agent": "a1b2c3d4", "agentName": "billing refactor", "profile": "reviewer", "tool": "argus_call", "target": "POST /api/gitlab/sync", "allowed": false, "status": null, "detail": null, "ms": 3 },
+    { "at": "2026-11-28T10:04:58.000Z", "agent": "a1b2c3d4", "agentName": "billing refactor", "profile": "reviewer", "tool": "argus_call", "target": "GET /api/gitlab/mrs", "allowed": true, "status": 200, "detail": null, "ms": 41 }
+  ]
+}
+```
+
+`GET /api/agents/profiles` lists the profiles; `DELETE /api/agents/profiles/<name>` and
+`DELETE /api/agents/agents/<id>` delete a profile and an agent's own profile (204, or 404 when there is none).
+
+What an agent does with its tools, in its own words: "call `argus_endpoints`" lists what it may reach;
+`argus_call` with `{ "method": "GET", "path": "/api/gitlab/mrs" }` reads the merge requests;
+`peer_prompt` with `{ "agent": "builder", "text": "Run the tests." }` hands work over.
+
+From another module, with `"argus": { "needs": { "modules": { "agents": "^0.1.0" } } }` in its `package.json`:
+
+```ts
+const { agents } = app.modules
+const { profile, rights } = await agents.rightsOf('a1b2c3d4')
+const refused = (await agents.audit({ agent: 'a1b2c3d4', limit: 50 })).filter((e) => !e.allowed)
+```
+
+## API for other modules
+
+```ts
+rightsOf(agent: string): Promise<{ profile: string | null; rights: { modules: Record<string, 'none' | 'read' | 'write'>; peers: { read: string[]; prompt: string[]; readableBy: string[]; promptableBy: string[] } } }>
+```
+
+An agent's profile (its own, else `defaultProfile`, else `null`) and its rights (the profile's, with its overrides).
+Reads Postgres; rejects with its error.
+
+```ts
+profiles(): Promise<Profile[]>
+audit(query?: { agent?: string; tool?: string; since?: string; limit?: number }): Promise<AuditEntry[]>
+```
+
+What `GET /api/agents/profiles` and `GET /api/agents/audit` answer (`limit` defaults to 200, cut to 5,000). Read
+Postgres.
+
+## Events
+
+Not applicable: the module publishes no events. Read the audit with `audit()` or `GET /api/agents/audit`.
+
+## Settings
+
+```json
+"modules": {
+  "agents": {
+    "settings": { "defaultProfile": "reader", "promptsPerMinute": 6 }
+  }
+}
+```
+
+- `defaultProfile`: the profile of an agent given none. Without it (or when no profile has that name) such an agent
+  may do nothing: the safe default. Set it to a narrow profile when every agent should see a little.
+- `maxResponseBytes`: the most of a route's answer `argus_call` gives (an agent's context is not free).
+- `historyLimit`: the most entries `peer_history` gives at once.
+- `promptsPerMinute`: how many prompts one agent may send others a minute; it keeps two agents from prompting each
+  other in a loop.
+- `catalogSeconds`: how long the list of routes open to agents is kept before `/core/skill` is read again; a module
+  enabled or upgraded shows within that time.
+
+## Storage
+
+Postgres, schema `agents`, created at the module's start if missing (under an advisory lock):
+
+- `agents.profiles`: `name`, `description`, `rights` (jsonb: `modules`, `peers`), `created_at`, `updated_at`.
+- `agents.assignments`: `agent` (its id), `profile`, `overrides` (jsonb), `updated_at`.
+- `agents.audit`: `id`, `at`, `agent`, `agent_name`, `profile`, `tool`, `target`, `allowed`, `status`, `detail`,
+  `ms`; indexes on `(agent, at desc)` and `(at)`. Nothing deletes audit rows.
+
+Everything outlives restarts. The list of routes open to agents is kept in memory only.
+
+## Failure modes
+
+- Postgres not enabled: the module does not start (503 `ARGUS_MODULE_FAILED`); `terminals` not running: the same.
+- An agent whose adapter does not take MCP servers over ACP (`mcp` false; Claude's `claude-agent-acp` does, others
+  may not), or whose session opened before this module ran, has no tools; a session opened (or resumed) after it
+  started has them. MCP-over-ACP is a draft of ACP: an adapter may change it.
+- A tool call an agent's rights do not let is answered as a refusal (`isError`, the reason), and audited with
+  `allowed: false`. A route that answers 4xx or 5xx is passed on with its status, as an error result.
+- An audit row that cannot be written (Postgres lost) is logged as `an agent tool call could not be audited`; the
+  call itself is answered. Routes of this module answer 500 while Postgres is lost.
+- Bad input: 400 for a profile name outside `[a-z][a-z0-9_-]{0,63}`, a level other than `none`, `read`, `write`, a
+  selector of another form, more than 100 selectors in a list; 404 `AGENTS_NOT_FOUND` for giving an agent a profile
+  that does not exist, and for deleting what is not there.
+- An MCP request of another protocol version than `2026-07-28` is answered with MCP's error `-32022`.
+
+## Security
+
+The module reaches its own schema, `terminals`' agents (their list, their conversations), and the server's routes
+through `app.argus.inject`, as the operator: only the routes a profile reaches, which are only the routes their
+modules marked `schema.agent`. Who calls a tool is the ACP connection the request came on, which an agent cannot
+choose; the `sessionId` and `toolCallId` a request names are not trusted. None of this module's own routes is marked:
+an agent cannot read or change profiles, assignments or the audit.
+
+Whoever holds the Argus token can give any agent any profile. A profile's `write` on a module lets its agents do what
+that module's write routes do (merge requests through `glab`, workspaces started and run); give it with care. An agent
+that runs as the same OS user as the server can still read the token file with its own shell and bypass all of this:
+the rights are a real boundary for agents in a VM or on another machine, and an agreement for the others. Prompts
+between agents are marked with their sender, so an agent can tell a peer's words from the operator's.
+
+## Not for
+
+- Agents that are not ACP agents of `terminals` (a CLI agent typed into a plain terminal): they have no tools here.
+- Giving an agent the Argus token: this module exists so that it needs none.
+- Approving an agent's actions as they happen (`ask`): not built yet; a right is given or not.
+- A change of what a route allows: that is the module's own `schema.agent`, decided in its code.
