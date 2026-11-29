@@ -1,6 +1,8 @@
 // The tools Argus gives AI agents over MCP-over-ACP: the routes they may call (schema.agent, checked against the
 // caller's level on the module), and other agents' conversations and prompts (checked against both sides' rights).
 // Who calls is the ACP connection the request came on (terminals tells), never something the request says.
+import { createHash } from 'node:crypto'
+
 import { fromMcpServer } from '@agentclientprotocol/sdk/experimental/mcp-server'
 import type { McpServerAdapter } from '@agentclientprotocol/sdk/experimental/mcp-server'
 import { McpServer } from '@modelcontextprotocol/server'
@@ -99,9 +101,10 @@ function summary(entry: Entry, index: number): Json | null {
 
 export interface Gateway {
   // Serves one MCP request of an agent (the handler terminals calls).
-  serve(call: McpCall): Promise<Json>
+  serve: (call: McpCall) => Promise<Json>
   // The routes an agent may call now, by its rights.
   reachable(rights: Rights): Promise<Marked[]>
+  instructions(agent: AgentView): Promise<string | undefined>
   close(): Promise<void>
 }
 
@@ -142,6 +145,18 @@ export function gateway(deps: GatewayDeps): Gateway {
   const reachable = async (rights: Rights) =>
     (await catalog()).filter((route) => reaches(levelOf(rights, route.module), route.agent))
 
+  const canAsk = async (agent: AgentView): Promise<boolean> => {
+    if (!reaches(levelOf((await deps.party(agent)).rights, 'questions'), 'write')) return false
+    const status = await deps.inject({ method: 'GET', url: '/core/status' })
+    const body: unknown = JSON.parse(status.body)
+    return (
+      status.statusCode === 200 &&
+      isJson(body) &&
+      Array.isArray(body.modules) &&
+      body.modules.some((m: unknown) => isJson(m) && m.name === 'questions' && m.state === 'running')
+    )
+  }
+
   // The prompts each agent sent in the last minute, against promptsPerMinute.
   const sent = new Map<string, number[]>()
   const allowPrompt = (id: string): boolean => {
@@ -166,7 +181,7 @@ export function gateway(deps: GatewayDeps): Gateway {
   }
 
   // The MCP server of one calling agent: its tools close over who it is.
-  const serverFor = (callerId: string) => {
+  const serverFor = (callerId: string, withQuestions: boolean) => {
     const me = async (): Promise<Party> => {
       const view = deps.agents().find((a) => a.id === callerId)
       if (view === undefined) throw new Error('the calling agent is gone')
@@ -363,22 +378,81 @@ export function gateway(deps: GatewayDeps): Gateway {
           return { result: text(`sent to ${found.name}`), allowed: true, status: answer.statusCode }
         }),
     )
+    if (withQuestions)
+      server.registerTool(
+        'ask_human',
+        {
+          description:
+            'Save one decision needed from the operator. Use a new requestKey per decision and reuse it on retry. A successful open question ends your turn.',
+          inputSchema: z.strictObject({
+            requestKey: z.string().trim().min(1).max(100),
+            question: z.string().trim().min(1).max(4000),
+            reason: z.string().trim().min(1).max(4000),
+            options: z
+              .array(z.strictObject({ id: z.string().min(1).max(80), label: z.string().min(1).max(500) }))
+              .max(20)
+              .optional(),
+            recommended: z.string().min(1).max(80).optional(),
+          }),
+        },
+        async ({ requestKey, ...draft }) =>
+          audited('ask_human', null, async (party) => {
+            if (!reaches(levelOf(party.rights, 'questions'), 'write'))
+              return { result: refused('ask_human needs write on questions'), allowed: false }
+            const conversation = deps.agents().find((agent) => agent.id === callerId)?.sessionId
+            if (!conversation) return { result: refused('the calling agent has no session'), allowed: false }
+            const bytes = createHash('sha256')
+              .update(JSON.stringify([callerId, conversation, requestKey]))
+              .digest()
+            bytes[6] = (bytes.readUInt8(6) & 15) | 128
+            bytes[8] = (bytes.readUInt8(8) & 63) | 128
+            const hex = bytes.toString('hex')
+            const id = [
+              hex.slice(0, 8),
+              hex.slice(8, 12),
+              hex.slice(12, 16),
+              hex.slice(16, 20),
+              hex.slice(20, 32),
+            ].join('-')
+            const answer = await deps.inject({
+              method: 'PUT',
+              url: '/api/questions/' + id,
+              payload: { ...draft, agent: callerId, conversation },
+            })
+            const body: unknown = JSON.parse(answer.body)
+            if (answer.statusCode !== 200 && answer.statusCode !== 201)
+              return {
+                result: refused(
+                  isJson(body) ? (str(body.message) ?? 'question could not be saved') : 'question could not be saved',
+                ),
+                allowed: true,
+                status: answer.statusCode,
+              }
+            return { result: text(body), allowed: true, status: answer.statusCode }
+          }),
+      )
     return server
   }
 
   // One adapter per calling agent, made when it first asks.
   const adapters = new Map<string, McpServerAdapter>()
-  const adapterFor = (id: string): McpServerAdapter => {
-    let adapter = adapters.get(id)
+  const adapterFor = (id: string, withQuestions: boolean): McpServerAdapter => {
+    const key = JSON.stringify([id, withQuestions])
+    let adapter = adapters.get(key)
     if (adapter === undefined) {
-      adapter = fromMcpServer(() => serverFor(id))
-      adapters.set(id, adapter)
+      adapter = fromMcpServer(() => serverFor(id, withQuestions))
+      adapters.set(key, adapter)
     }
     return adapter
   }
 
   return {
     reachable,
+    async instructions(agent) {
+      return (await canAsk(agent))
+        ? 'When a human decision blocks the work, first finish anything independent of it. If ask_human is available, call it with one clear question and why the decision matters. Give choices and a recommendation when helpful. After saving an open question, end your turn. Resume when the operator answers. For completed work, report the result.'
+        : undefined
+    },
     async serve({ agent, message }) {
       const requestId = str(message.requestId)
       const method = str(message.method)
@@ -400,7 +474,9 @@ export function gateway(deps: GatewayDeps): Gateway {
       const capabilities = meta[META_CAPABILITIES]
       if (!isJson(capabilities))
         return { error: { code: -32602, message: `missing ${META_CAPABILITIES} in params._meta` } }
-      const outcome = await adapterFor(agent.id).handler({
+      const withQuestions =
+        method === 'tools/list' ? await canAsk(agent) : method === 'tools/call' && params.name === 'ask_human'
+      const outcome = await adapterFor(agent.id, withQuestions).handler({
         serverId: 'argus',
         requestId,
         method,

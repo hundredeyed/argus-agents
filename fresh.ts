@@ -9,10 +9,13 @@ export interface AgentsSource {
 }
 
 /** Calls onNew once for every new agent; stop() ends the watch and waits for the calls running. */
-export function onNewAgents(source: AgentsSource, onNew: (id: string) => Promise<void>): { stop(): Promise<void> } {
+export function onNewAgents(
+  source: AgentsSource,
+  onNew: (id: string) => Promise<void>,
+): { assigned(id: string): Promise<void> | undefined; stop(): Promise<void> } {
   const known = new Set(source.list().map((a) => a.id))
   let settled = false
-  const running = new Set<Promise<void>>()
+  const running = new Map<string, Promise<void>>()
   const unsubscribe = source.subscribe((event) => {
     const { agent } = event
     const id =
@@ -26,17 +29,18 @@ export function onNewAgents(source: AgentsSource, onNew: (id: string) => Promise
     if (id === undefined || known.has(id)) return
     known.add(id)
     if (!settled) return
-    const call = onNew(id).finally(() => running.delete(call))
-    running.add(call)
+    const call = onNew(id).finally(() => running.delete(id))
+    running.set(id, call)
   })
   void source.found().then(() => {
     for (const agent of source.list()) known.add(agent.id)
     settled = true
   })
   return {
+    assigned: (id) => running.get(id),
     async stop() {
       unsubscribe()
-      await Promise.all(running)
+      await Promise.all(running.values())
     },
   }
 }

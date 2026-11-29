@@ -5,6 +5,7 @@
 import { Type, type Static, type TSchema } from '@fastify/type-provider-typebox'
 import type { ArgusModule } from 'argus'
 
+import type { AgentView } from '../terminals/index.ts'
 import {
   assignment,
   assignments,
@@ -289,7 +290,6 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     promptsPerMinute: config.promptsPerMinute,
     catalogMs: config.catalogSeconds * 1000,
   })
-  const stop = terminals.agents.serveMcp((call) => tools.serve(call))
 
   // Every agent created from now on is given the default profile, if there is one, at once. The agents there are
   // when the module starts, and those terminals finds again after a restart, are old ones: they keep what they have.
@@ -304,6 +304,14 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       app.log.warn({ err, agent: id }, 'a new agent could not be given the default profile')
     }
   })
+  const stop = terminals.agents.serveMcp(
+    Object.assign(tools.serve, {
+      async instructions(agent: AgentView) {
+        await watch.assigned(agent.id)
+        return tools.instructions(agent)
+      },
+    }),
+  )
   app.addHook('onClose', async () => {
     stop()
     await watch.stop()

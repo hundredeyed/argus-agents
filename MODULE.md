@@ -43,6 +43,8 @@ would either get that token or nothing, and nobody would know afterwards what an
     `promptsPerMinute` a minute per sender. A busy agent takes it into its turn when its adapter steers, else
     `terminals` refuses it (409), which the tool says.
 
+  - `ask_human { requestKey, question, reason, options?, recommended? }` saves a decision for the operator in the calling agent’s current conversation. It appears when `questions` runs and the agent has `write` on it. Use the same key and payload on retry. New sessions receive a rule to finish independent work and end the turn after saving an open question. An operator can answer through the questions API.
+
   `agent` is an agent's id or its exact name. A refusal is a tool result with `isError` and a reason, not an MCP error.
 
 - **Audit**: one row per tool call: when, which agent (id, name, profile), which tool, on what (`METHOD path`, an

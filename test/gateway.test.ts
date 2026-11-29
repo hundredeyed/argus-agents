@@ -2,6 +2,9 @@
 // module whose routes are marked schema.agent. Agents, their conversations and their profiles are given by the test;
 // a prompt to another agent is caught, never sent.
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { symlink } from 'node:fs/promises'
+import path from 'node:path'
 import { afterEach, test } from 'node:test'
 
 import type { FastifyInstance } from 'fastify'
@@ -32,6 +35,7 @@ const view = (id: string, name: string): AgentView =>
   ({
     id,
     name,
+    sessionId: randomUUID(),
     kind: 'claude',
     cwd: '/w',
     terminal: 't1',
@@ -40,7 +44,11 @@ const view = (id: string, name: string): AgentView =>
     mcp: true,
   }) as unknown as AgentView
 
-async function setup(profiles: Record<string, { profile: string | null; rights: Rights }>, promptsPerMinute = 6) {
+async function setup(
+  profiles: Record<string, { profile: string | null; rights: Rights }>,
+  promptsPerMinute = 6,
+  database?: string,
+) {
   const modulesDir = await makeModules({
     shop: {
       code: `export default async (app) => {
@@ -51,7 +59,9 @@ async function setup(profiles: Record<string, { profile: string | null; rights: 
       }`,
     },
   })
-  const app = await buildServer({ config: testConfig({ modulesDir }), token: TOKEN })
+  if (database) await symlink(path.resolve(import.meta.dirname, '../../questions'), path.join(modulesDir, 'questions'))
+  const config = testConfig({ modulesDir, ...(database && { postgres: { enabled: true, url: database } }) })
+  const app = await buildServer({ config, token: TOKEN })
   apps.push(app)
   const agents = [view('lead1', 'lead'), view('build1', 'builder'), view('lone1', 'loner')]
   const prompts: { url: string; payload: unknown }[] = []
@@ -112,7 +122,7 @@ async function setup(profiles: Record<string, { profile: string | null; rights: 
     const said = outcome.result?.content?.[0]?.text ?? ''
     return { said, error: outcome.result?.isError === true }
   }
-  return { ask, tool, prompts, audits }
+  return { ask, tool, prompts, audits, g, agents }
 }
 
 const peers = (p: Partial<Rights['peers']>): Rights['peers'] => ({
@@ -239,3 +249,34 @@ test("peer tools: only agents both sides allow; a prompt is marked as the sender
   )
   assert.equal(prompts.length, 2)
 })
+
+test(
+  'ask_human saves one question in the calling session across retries',
+  {
+    skip: !process.env.QUESTIONS_TEST_DATABASE_URL && 'Requires disposable Postgres and the questions module.',
+  },
+  async () => {
+    const { ask, tool, g, agents } = await setup(
+      {
+        lead1: { profile: 'lead', rights: { ...PROFILES.lead1.rights, modules: { questions: 'write' } } },
+      },
+      6,
+      process.env.QUESTIONS_TEST_DATABASE_URL,
+    )
+    const [lead, other] = agents
+    assert.ok(lead && other)
+    assert.match((await g.instructions(lead)) ?? '', /ask_human/)
+    assert.equal(await g.instructions(other), undefined)
+    assert.ok((await ask(lead.id, 'tools/list')).result?.tools?.some((t) => t.name === 'ask_human'))
+    const args = { requestKey: 'target', question: 'Where?', reason: 'Two environments exist.' }
+    const saved = await tool(lead.id, 'ask_human', args)
+    assert.equal(saved.error, false, saved.said)
+    const row = JSON.parse(saved.said) as { agent: string; conversation: string; state: string }
+    assert.equal(row.agent, lead.id)
+    assert.equal(row.conversation, lead.sessionId)
+    assert.equal(row.state, 'open')
+    assert.deepEqual(await tool(lead.id, 'ask_human', args), saved)
+    assert.equal((await tool(lead.id, 'ask_human', { ...args, requestKey: 'another' })).error, true)
+    assert.equal((await tool(other.id, 'ask_human', args)).error, true)
+  },
+)
