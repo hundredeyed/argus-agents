@@ -263,7 +263,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
           headers: { 'content-type': 'application/json' },
         }),
       })
-      return { statusCode: answer.statusCode, headers: answer.headers, body: answer.body }
+      return { statusCode: answer.statusCode, headers: answer.headers, body: answer.body, raw: answer.rawPayload }
     },
     agents: () => terminals.agents.list(),
     conversation: async (id, from) => (await terminals.agents.get(id, from)).entries,

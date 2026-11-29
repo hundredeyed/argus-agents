@@ -56,6 +56,7 @@ async function setup(
         app.post('/items', { schema: { description: 'Adds an item.', agent: 'write' } }, async (request, reply) => reply.code(201).send({ added: request.body.name }))
         app.delete('/items', { schema: { description: 'Deletes every item.' } }, async () => 'gone')
         app.get('/items/:id', { schema: { description: 'One item.', agent: 'read' } }, async (request) => ({ id: request.params.id }))
+        app.get('/items/:id/photo', { schema: { description: 'A picture of an item.', agent: 'read' } }, async (request, reply) => reply.header('content-type', request.params.id === 'big' ? 'image/png' : request.params.id === 'pdf' ? 'application/pdf' : 'image/jpeg').send(Buffer.alloc(request.params.id === 'big' ? 4 * 1024 * 1024 : 5, 7)))
       }`,
     },
   })
@@ -86,7 +87,7 @@ async function setup(
           headers: { 'content-type': 'application/json' },
         }),
       })
-      return { statusCode: r.statusCode, headers: r.headers, body: r.body }
+      return { statusCode: r.statusCode, headers: r.headers, body: r.body, raw: r.rawPayload }
     },
     agents: () => agents,
     conversation: async (_id, from) => conversation.slice(from),
@@ -113,14 +114,18 @@ async function setup(
       agent: caller,
       message: { serverId: 'argus', requestId: `r${String(n)}`, method, params: { ...params, _meta: meta } },
     }) as Promise<{
-      result?: { content?: { text: string }[]; isError?: boolean; tools?: { name: string }[] }
+      result?: {
+        content?: { type?: string; text?: string; data?: string; mimeType?: string }[]
+        isError?: boolean
+        tools?: { name: string }[]
+      }
       error?: { code: number }
     }>
   }
   const tool = async (agent: string, name: string, args: Record<string, unknown> = {}) => {
     const outcome = await ask(agent, 'tools/call', { name, arguments: args })
     const said = outcome.result?.content?.[0]?.text ?? ''
-    return { said, error: outcome.result?.isError === true }
+    return { said, error: outcome.result?.isError === true, content: outcome.result?.content ?? [] }
   }
   return { ask, tool, prompts, audits, g, agents }
 }
@@ -164,15 +169,32 @@ test('discovery and the five tools, over MCP 2026-07-28; another version is refu
   assert.equal(old.error?.code, -32022)
 })
 
+test('a picture a route answers goes to the agent as a picture; other files and large ones are only named', async () => {
+  const { tool } = await setup(PROFILES)
+  const shown = await tool('build1', 'argus_call', { method: 'GET', path: '/api/shop/items/7/photo' })
+  assert.deepEqual(JSON.parse(shown.said), { status: 200, body: '(image/jpeg, 5 bytes: the picture follows)' })
+  assert.deepEqual(shown.content[1], {
+    type: 'image',
+    data: Buffer.alloc(5, 7).toString('base64'),
+    mimeType: 'image/jpeg',
+  })
+  const big = await tool('build1', 'argus_call', { method: 'GET', path: '/api/shop/items/big/photo' })
+  assert.deepEqual(JSON.parse(big.said), { status: 200, body: '(image/png, 4194304 bytes, too large to show)' })
+  assert.equal(big.content.length, 1)
+  const pdf = await tool('build1', 'argus_call', { method: 'GET', path: '/api/shop/items/pdf/photo' })
+  assert.deepEqual(JSON.parse(pdf.said), { status: 200, body: '(application/pdf, 5 bytes, not shown)' })
+  assert.equal(pdf.content.length, 1)
+})
+
 test('argus_endpoints and argus_call give an agent only the marked routes its level reaches', async () => {
   const { tool, audits } = await setup(PROFILES)
   const reader = JSON.parse((await tool('build1', 'argus_endpoints')).said) as { method: string; path: string }[]
   assert.deepEqual(
     reader.map((r) => `${r.method} ${r.path}`),
-    ['GET /api/shop/items', 'GET /api/shop/items/:id'],
+    ['GET /api/shop/items', 'GET /api/shop/items/:id', 'GET /api/shop/items/:id/photo'],
   )
   const writer = JSON.parse((await tool('lead1', 'argus_endpoints', { module: 'shop' })).said) as { path: string }[]
-  assert.equal(writer.length, 3)
+  assert.equal(writer.length, 4)
   assert.equal((await tool('lone1', 'argus_endpoints')).said, 'No Argus route is open to you.')
 
   const read = await tool('build1', 'argus_call', { method: 'GET', path: '/api/shop/items' })

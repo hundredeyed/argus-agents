@@ -35,7 +35,9 @@ would either get that token or nothing, and nobody would know afterwards what an
   over ACP, `mcp` of the agent in `terminals`, and this module runs):
   - `argus_endpoints { module? }`: the routes it may call, with their description, mark and request schema;
   - `argus_call { method, path, query?, body? }`: calls one of them, inside the server, as the operator; answers the
-    route's status and body (JSON parsed, text as text, anything else named only), cut at `maxResponseBytes`;
+    route's status and body (JSON parsed, text as text), cut at `maxResponseBytes`; a picture a route answers (JPEG,
+    PNG, WebP or GIF up to 3 MB) is given to the agent as a picture to look at; any other file, or a larger
+    picture, is named only (its type and size);
   - `peers_list {}`: the other agents it may read or prompt;
   - `peer_history { agent, from?, limit? }`: another agent's conversation from entry `from` (words, tool calls by
     title and state, turn ends), at most `historyLimit` entries;

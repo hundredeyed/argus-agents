@@ -38,6 +38,8 @@ export interface Answer {
   statusCode: number
   headers: Record<string, unknown>
   body: string
+  // The answer's bytes, for one that is not text: a picture is passed on to the agent as a picture.
+  raw?: Buffer
 }
 
 export interface GatewayDeps {
@@ -66,12 +68,18 @@ export interface GatewayDeps {
   now?: () => number
 }
 
-// What a tool answers: text, and whether it is an error (a refusal, or a route that answered 4xx or 5xx).
+// What a tool answers: text (and, for a route that answered a picture, the picture), and whether it is an error (a
+// refusal, or a route that answered 4xx or 5xx).
 interface ToolResult {
   [key: string]: unknown
-  content: { type: 'text'; text: string }[]
+  content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]
   isError?: boolean
 }
+
+// The kinds of picture an agent is shown, and the most bytes of one: base64 makes it a third longer, and a model
+// takes a picture of a few MB at the most.
+const PICTURES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+const MOST_PICTURE_BYTES = 3 * 1024 * 1024
 
 const text = (value: unknown): ToolResult => ({
   content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }],
@@ -272,8 +280,32 @@ export function gateway(deps: GatewayDeps): Gateway {
             } catch {
               shown = answer.body
             }
-          } else if (!type.startsWith('text/') && type !== '')
-            shown = `(${type}, ${String(answer.body.length)} bytes, not shown)`
+          } else if (!type.startsWith('text/') && type !== '') {
+            // A picture a route answered (a receipt's photo, a screenshot) goes to the agent as one, to look at.
+            const mimeType = type.split(';')[0]?.trim() ?? type
+            const picture =
+              answer.statusCode < 300 && PICTURES.has(mimeType) && answer.raw !== undefined ? answer.raw : undefined
+            if (picture !== undefined && picture.length <= MOST_PICTURE_BYTES) {
+              return {
+                result: {
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify({
+                        status: answer.statusCode,
+                        body: `(${mimeType}, ${String(picture.length)} bytes: the picture follows)`,
+                      }),
+                    },
+                    { type: 'image', data: picture.toString('base64'), mimeType },
+                  ],
+                },
+                allowed: true,
+                status: answer.statusCode,
+              }
+            }
+            const size = answer.raw?.length ?? answer.body.length
+            shown = `(${type}, ${String(size)} bytes, ${picture === undefined ? 'not shown' : 'too large to show'})`
+          }
           let out = JSON.stringify({ status: answer.statusCode, body: shown }, null, 2)
           if (out.length > deps.maxResponseBytes)
             out = `${out.slice(0, deps.maxResponseBytes)}\n… cut at ${String(deps.maxResponseBytes)} characters`
