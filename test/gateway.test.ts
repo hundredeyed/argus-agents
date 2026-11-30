@@ -67,6 +67,8 @@ async function setup(
   const agents = [view('lead1', 'lead'), view('build1', 'builder'), view('lone1', 'loner')]
   const prompts: { url: string; payload: unknown }[] = []
   const audits: { tool: string; target: string | null; allowed: boolean; status: number | null }[] = []
+  // What was called inside the server, and for which agent.
+  const calledFor: string[] = []
   const conversation: Entry[] = [
     { kind: 'user', text: 'Pull the invoice logic out.' },
     { kind: 'tool', id: 't1', title: 'Read invoice.ts', status: 'completed' } as unknown as Entry,
@@ -74,7 +76,8 @@ async function setup(
     { kind: 'turn', stopReason: 'end_turn' },
   ]
   const deps: GatewayDeps = {
-    inject: async ({ method, url, payload }) => {
+    inject: async ({ method, url, payload, agent }) => {
+      calledFor.push(`${agent ?? '-'} ${method} ${url}`)
       if (url.startsWith('/api/terminals/')) {
         prompts.push({ url, payload })
         return { statusCode: 200, headers: { 'content-type': 'application/json' }, body: '{"agent":{}}' }
@@ -127,7 +130,7 @@ async function setup(
     const said = outcome.result?.content?.[0]?.text ?? ''
     return { said, error: outcome.result?.isError === true, content: outcome.result?.content ?? [] }
   }
-  return { ask, tool, prompts, audits, g, agents }
+  return { ask, tool, prompts, audits, calledFor, g, agents }
 }
 
 const peers = (p: Partial<Rights['peers']>): Rights['peers'] => ({
@@ -187,7 +190,7 @@ test('a picture a route answers goes to the agent as a picture; other files and 
 })
 
 test('argus_endpoints and argus_call give an agent only the marked routes its level reaches', async () => {
-  const { tool, audits } = await setup(PROFILES)
+  const { tool, audits, calledFor } = await setup(PROFILES)
   const reader = JSON.parse((await tool('build1', 'argus_endpoints')).said) as { method: string; path: string }[]
   assert.deepEqual(
     reader.map((r) => `${r.method} ${r.path}`),
@@ -199,6 +202,9 @@ test('argus_endpoints and argus_call give an agent only the marked routes its le
 
   const read = await tool('build1', 'argus_call', { method: 'GET', path: '/api/shop/items' })
   assert.deepEqual(JSON.parse(read.said), { status: 200, body: ['apple'] })
+  // The route is told which agent it is called for; the catalog is read for nobody.
+  assert.equal(calledFor.includes('build1 GET /api/shop/items'), true)
+  assert.equal(calledFor.includes('- GET /core/status'), true)
   const one = await tool('build1', 'argus_call', { method: 'GET', path: '/api/shop/items/7' })
   assert.deepEqual(JSON.parse(one.said), { status: 200, body: { id: '7' } })
   const denied = await tool('build1', 'argus_call', { method: 'POST', path: '/api/shop/items', body: { name: 'pear' } })

@@ -254,14 +254,15 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
   }
 
   const tools = gateway({
-    inject: async ({ method, url, payload }) => {
+    inject: async ({ method, url, payload, agent }) => {
       const answer = await app.argus.inject({
         method,
         url,
-        ...(payload !== undefined && {
-          payload: JSON.stringify(payload),
-          headers: { 'content-type': 'application/json' },
-        }),
+        ...(payload !== undefined && { payload: JSON.stringify(payload) }),
+        headers: {
+          ...(payload !== undefined && { 'content-type': 'application/json' }),
+          ...(agent !== undefined && { 'x-argus-agent': agent }),
+        },
       })
       return { statusCode: answer.statusCode, headers: answer.headers, body: answer.body, raw: answer.rawPayload }
     },

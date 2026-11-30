@@ -37,7 +37,8 @@ would either get that token or nothing, and nobody would know afterwards what an
   - `argus_call { method, path, query?, body? }`: calls one of them, inside the server, as the operator; answers the
     route's status and body (JSON parsed, text as text), cut at `maxResponseBytes`; a picture a route answers (JPEG,
     PNG, WebP or GIF up to 3 MB) is given to the agent as a picture to look at; any other file, or a larger
-    picture, is named only (its type and size);
+    picture, is named only (its type and size). The route is told which agent it is called for, in the header
+    `x-argus-agent` (the agent's id), and may answer an agent less than it answers the operator;
   - `peers_list {}`: the other agents it may read or prompt;
   - `peer_history { agent, from?, limit? }`: another agent's conversation from entry `from` (words, tool calls by
     title and state, turn ends), at most `historyLimit` entries;

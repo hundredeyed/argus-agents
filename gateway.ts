@@ -43,8 +43,9 @@ export interface Answer {
 }
 
 export interface GatewayDeps {
-  // Calls a route as the operator (app.argus.inject).
-  inject(options: { method: string; url: string; payload?: unknown }): Promise<Answer>
+  // Calls a route as the operator (app.argus.inject). `agent` is the id of the agent a module's route is called
+  // for: the route is told of it, in the header x-argus-agent, and may answer an agent less than the operator.
+  inject(options: { method: string; url: string; payload?: unknown; agent?: string }): Promise<Answer>
   // The agents there are now.
   agents(): AgentView[]
   // An agent's conversation from entry `from` on.
@@ -271,7 +272,12 @@ export function gateway(deps: GatewayDeps): Gateway {
             }
           const search = query === undefined ? '' : new URLSearchParams(query).toString()
           const url = search === '' ? path : `${path}${path.includes('?') ? '&' : '?'}${search}`
-          const answer = await deps.inject({ method, url, ...(body !== undefined && { payload: body }) })
+          const answer = await deps.inject({
+            method,
+            url,
+            agent: party.who.id,
+            ...(body !== undefined && { payload: body }),
+          })
           const type = str(answer.headers['content-type']) ?? ''
           let shown: unknown = answer.body
           if (type.startsWith('application/json')) {
