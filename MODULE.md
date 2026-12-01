@@ -50,6 +50,11 @@ would either get that token or nothing, and nobody would know afterwards what an
 
   `agent` is an agent's id or its exact name. A refusal is a tool result with `isError` and a reason, not an MCP error.
 
+  A new session is told, in its system prompt, the modules its agent reaches (one line each: the name, `read only` or
+  `read and write`, the module's description) and to look there first, with `argus_endpoints` and `argus_call`, when a
+  request touches any of them. The list is as the rights were when the session began: an agent given rights later is
+  told nothing new, though its tools answer by the new rights at once.
+
 - **Audit**: one row per tool call: when, which agent (id, name, profile), which tool, on what (`METHOD path`, an
   agent, a module), whether its rights let it, the called route's status, and how long it took.
 

@@ -108,6 +108,9 @@ function summary(entry: Entry, index: number): Json | null {
   }
 }
 
+const ASK =
+  'When a human decision blocks the work, first finish anything independent of it. If ask_human is available, call it with one clear question and why the decision matters. Give choices and a recommendation when helpful. After saving an open question, end your turn. Resume when the operator answers. For completed work, report the result.'
+
 export interface Gateway {
   // Serves one MCP request of an agent (the handler terminals calls).
   serve: (call: McpCall) => Promise<Json>
@@ -121,19 +124,22 @@ export function gateway(deps: GatewayDeps): Gateway {
   const now = deps.now ?? Date.now
 
   // The marked routes of every running module, from /core/status and /core/skill/<module>, kept for catalogMs.
-  let cached: { at: number; routes: Marked[] } | undefined
-  const catalog = async (): Promise<Marked[]> => {
-    if (cached !== undefined && now() - cached.at < deps.catalogMs) return cached.routes
+  // With them, what each of those modules says it is (its description), for the instructions.
+  let cached: { at: number; routes: Marked[]; about: Map<string, string> } | undefined
+  const read = async (): Promise<{ routes: Marked[]; about: Map<string, string> }> => {
+    if (cached !== undefined && now() - cached.at < deps.catalogMs) return cached
     const status = await deps.inject({ method: 'GET', url: '/core/status' })
     const listed: unknown = JSON.parse(status.body)
     const modules = isJson(listed) && Array.isArray(listed.modules) ? listed.modules.filter(isJson) : []
     const routes: Marked[] = []
+    const about = new Map<string, string>()
     for (const module of modules) {
       const name = str(module.name)
       if (name === undefined || module.state !== 'running') continue
       const skill = await deps.inject({ method: 'GET', url: `/core/skill/${encodeURIComponent(name)}` })
       const parsed: unknown = JSON.parse(skill.body)
       const endpoints = isJson(parsed) && Array.isArray(parsed.endpoints) ? parsed.endpoints.filter(isJson) : []
+      about.set(name, (isJson(parsed) ? str(parsed.description) : undefined) ?? '')
       for (const e of endpoints) {
         const agent = e.agent
         if ((agent !== 'read' && agent !== 'write') || e.websocket === true) continue
@@ -147,8 +153,27 @@ export function gateway(deps: GatewayDeps): Gateway {
         })
       }
     }
-    cached = { at: now(), routes }
-    return routes
+    cached = { at: now(), routes, about }
+    return cached
+  }
+  const catalog = async (): Promise<Marked[]> => (await read()).routes
+
+  // What an agent can reach, a line per module, for the system prompt of its session: without it an agent asked about
+  // the operator's money or tasks looks in its other connectors and in files, and never here.
+  const reach = async (agent: AgentView): Promise<string | undefined> => {
+    const { rights } = await deps.party(agent)
+    const { about } = await read()
+    const modules = [...new Set((await reachable(rights)).map((route) => route.module))]
+    if (modules.length === 0) return undefined
+    const lines = modules.map((name) => {
+      const says = about.get(name) ?? ''
+      return `- ${name} (${levelOf(rights, name) === 'write' ? 'read and write' : 'read only'})${says === '' ? '' : `: ${says}`}`
+    })
+    return [
+      "You are connected to Argus, the operator's own server, through the tools of the MCP server `argus` (argus_endpoints, argus_call; load them through tool search if they are not loaded). It holds the operator's own data:",
+      ...lines,
+      'When a request touches any of these, look here first, before other connectors, the web or local files: call argus_endpoints with the module to see its routes, then argus_call.',
+    ].join('\n')
   }
 
   const reachable = async (rights: Rights) =>
@@ -216,7 +241,7 @@ export function gateway(deps: GatewayDeps): Gateway {
       'argus_endpoints',
       {
         description:
-          "The Argus routes you may call with argus_call, by your profile: method, path, what each does, whether it reads or writes, and its request schema. Without module, every module's.",
+          "The routes of Argus, the operator's own server, that you may call with argus_call, by your profile: the operator's own data and tools (money, tasks, statistics and whatever else its modules hold). Look here first when asked about any of it. For each route: method, path, what each does, whether it reads or writes, and its request schema. Without module, every module's.",
         inputSchema: z.object({ module: z.string().max(100).optional() }),
       },
       async ({ module }) =>
@@ -487,9 +512,8 @@ export function gateway(deps: GatewayDeps): Gateway {
   return {
     reachable,
     async instructions(agent) {
-      return (await canAsk(agent))
-        ? 'When a human decision blocks the work, first finish anything independent of it. If ask_human is available, call it with one clear question and why the decision matters. Give choices and a recommendation when helpful. After saving an open question, end your turn. Resume when the operator answers. For completed work, report the result.'
-        : undefined
+      const parts = [await reach(agent), (await canAsk(agent)) ? ASK : undefined].filter((part) => part !== undefined)
+      return parts.length === 0 ? undefined : parts.join('\n\n')
     },
     async serve({ agent, message }) {
       const requestId = str(message.requestId)

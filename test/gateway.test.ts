@@ -172,6 +172,17 @@ test('discovery and the five tools, over MCP 2026-07-28; another version is refu
   assert.equal(old.error?.code, -32022)
 })
 
+test("an agent's session is told the modules it reaches, each with what it is; an agent without rights nothing", async () => {
+  const { g, agents } = await setup(PROFILES)
+  const [lead, builder, loner] = agents
+  assert.ok(lead && builder && loner)
+  const told = (await g.instructions(lead)) ?? ''
+  assert.match(told, /argus_endpoints/)
+  assert.match(told, /^- shop \(read and write\): /m)
+  assert.match((await g.instructions(builder)) ?? '', /^- shop \(read only\): /m)
+  assert.equal(await g.instructions(loner), undefined)
+})
+
 test('a picture a route answers goes to the agent as a picture; other files and large ones are only named', async () => {
   const { tool } = await setup(PROFILES)
   const shown = await tool('build1', 'argus_call', { method: 'GET', path: '/api/shop/items/7/photo' })
