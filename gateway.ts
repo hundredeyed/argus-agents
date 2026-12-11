@@ -109,7 +109,7 @@ function summary(entry: Entry, index: number): Json | null {
 }
 
 const ASK =
-  'When a human decision blocks the work, first finish anything independent of it. If ask_human is available, call it with one clear question and why the decision matters. Give choices and a recommendation when helpful. After saving an open question, end your turn. Resume when the operator answers. For completed work, report the result.'
+  'When a decision of the operator blocks the work, first finish everything that does not depend on it. Then ask through the tool ask_human, never only in the text of your answer: a question in text can be missed, one saved with ask_human waits for the operator until it is answered. Ask one clear question, say why the decision matters, and give choices and a recommendation when you can. After the question is saved, end your turn. Resume when the operator answers. Do not use ask_human to report finished work or for a question you can answer yourself.'
 
 export interface Gateway {
   // Serves one MCP request of an agent (the handler terminals calls).
