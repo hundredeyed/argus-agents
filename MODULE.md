@@ -61,7 +61,8 @@ would either get that token or nothing, and nobody would know afterwards what an
   the role's profile, when they are not there (`keepRole`), and never changes them after: the operator's changes
   (another model, other instructions, other rights) stay. The `memory` module digests the journal through the role
   `dreaming`.
-- **Service agent**: an agent started in a role (`start`). It is named `<role>-<six hex digits>`, given the role's
+- **Service agent**: an agent started in a role (`start`). It is named `<role>-<six hex digits>` unless the module
+  that starts it names it, given the role's
   profile at first sight (before its instructions are read), prompted by the module that started it, and ended
   (killed and forgotten by `terminals`, its profile taken away) when the task is over. Nobody watches it, so its
   permission requests are answered at once: a tool of Argus (`mcp__argus__*`) is allowed, since its rights are
@@ -249,9 +250,10 @@ the levels of `modules` (and no rights towards other agents), each only when the
 to the role as it is kept, which may be the operator's version. Both use Postgres.
 
 ```ts
-start(role: string): Promise<Worker>
+start(role: string, options?: { name?: string }): Promise<Worker>
 interface Worker {
   id: string
+  terminal: string
   prompt(text: string, options?: { timeoutMs?: number }): Promise<{ stopReason: string; text: string }>
   end(): Promise<void>
 }
@@ -262,8 +264,9 @@ when there is no such role, and with `terminals`' words when the start is refuse
 resolves when the turn ends, with its `stopReason` and what the agent itself said in it (the text of its answers,
 joined); one prompt at a time. It rejects when the turn takes longer than `timeoutMs` (10 minutes by default; the
 turn is then cancelled), when the agent ends, or when `terminals` refuses the prompt. `end()` kills the agent, has
-`terminals` forget it and takes its profile away; it never rejects. Every worker still there is ended when the server
-stops.
+`terminals` forget it and takes its profile away; it never rejects. When the server stops, the program of every
+worker still there is ended through herdr-core (the server's own routes answer 503 by then), and the next start
+forgets what is left of it, as it does any service agent an earlier server left behind (0.3.2).
 
 ```ts
 serviceAgents(): Promise<Map<string, string>>

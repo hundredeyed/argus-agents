@@ -323,9 +323,9 @@ export interface AgentsApi {
   roles(): Promise<Role[]>
   // Makes a role, and the profile it names, when they are not there; what the operator made or changed stays.
   keepRole(role: RoleDefault): Promise<Role>
-  // Starts an agent in a role and answers a worker over it: prompt() and end(). Rejects when there is no such role
-  // or terminals refuses the start.
-  start(role: string): Promise<Worker>
+  // Starts an agent in a role and answers a worker over it: prompt() and end(). name: what the agent is called
+  // (default: the role's name and six hex digits). Rejects when there is no such role or terminals refuses the start.
+  start(role: string, options?: { name?: string }): Promise<Worker>
   // The role of every agent ever started in one, by the agent's id: which conversations are the server's own.
   serviceAgents(): Promise<Map<string, string>>
 }
@@ -429,32 +429,36 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       'argus-service',
     )
   const workers = new Set<Worker>()
-  const startIn = async (name: string): Promise<Worker> => {
+  // POST /api/terminals/agent.<verb>, as the operator. While the server closes Fastify answers every request 503.
+  const agentCall = async (verb: string, body: Record<string, unknown>) => {
+    const answer = await app.argus.inject({
+      method: 'POST',
+      url: `/api/terminals/agent.${verb}`,
+      payload: JSON.stringify(body),
+      headers: { 'content-type': 'application/json' },
+    })
+    let parsed: unknown = null
+    try {
+      parsed = JSON.parse(answer.body)
+    } catch {
+      // not JSON: the status says it
+    }
+    return { status: answer.statusCode, body: parsed }
+  }
+
+  const startIn = async (name: string, options: { name?: string } = {}): Promise<Worker> => {
     const as = await role(app.pg, name)
     if (as === null) throw Object.assign(new Error(`no role "${name}"`), notFound(`no role "${name}"`))
     const cwd = as.cwd ?? path.join(serviceDir, as.name)
     if (as.cwd === null) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 })
-    const agentName = `${as.name}-${crypto.randomBytes(3).toString('hex')}`
+    const agentName = options.name ?? `${as.name}-${crypto.randomBytes(3).toString('hex')}`
+    if (starting.has(agentName)) throw new Error(`an agent named "${agentName}" is being started already`)
     starting.set(agentName, as)
     let worker: Worker
     try {
       worker = await startWorker(
         {
-          call: async (verb, body) => {
-            const answer = await app.argus.inject({
-              method: 'POST',
-              url: `/api/terminals/agent.${verb}`,
-              payload: JSON.stringify(body),
-              headers: { 'content-type': 'application/json' },
-            })
-            let parsed: unknown = null
-            try {
-              parsed = JSON.parse(answer.body)
-            } catch {
-              // not JSON: the status says it
-            }
-            return { status: answer.statusCode, body: parsed }
-          },
+          call: agentCall,
           get: (id, from) => terminals.agents.get(id, from),
           subscribe: (listener) => terminals.agents.subscribe(listener),
           warn: (fields, message) => {
@@ -480,22 +484,61 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     workers.add(worker)
     return {
       id: worker.id,
-      prompt: (text, options) => worker.prompt(text, options),
+      terminal: worker.terminal,
+      prompt: (text, promptOptions) => worker.prompt(text, promptOptions),
       async end() {
         workers.delete(worker)
         await worker.end()
-        // Its rights go with it; that it was a service agent stays known (agents.service).
-        await deleteAssignment(app.pg, worker.id).catch(() => false)
-        await serviceEnded(app.pg, worker.id).catch((err: unknown) => {
-          app.log.warn({ err, agent: worker.id }, "a service agent's end could not be recorded")
-        })
+        await gone(worker.id)
       },
     }
   }
 
+  // A service agent that is no more: its rights go with it; that it was one stays known (agents.service).
+  const gone = async (id: string) => {
+    await deleteAssignment(app.pg, id).catch(() => false)
+    await serviceEnded(app.pg, id).catch((err: unknown) => {
+      app.log.warn({ err, agent: id }, "a service agent's end could not be recorded")
+    })
+  }
+
+  // Service agents a server before this one left behind (it crashed, or its stop could not end them): nobody waits
+  // for them any more, so they are ended and forgotten once terminals has found its agents again.
+  let sweeping = true
+  const sweep = async () => {
+    await terminals.agents.found()
+    const service = await serviceAgents(app.pg)
+    for (const view of terminals.agents.list()) {
+      if (!sweeping) return
+      if (!service.has(view.id) || [...workers].some((w) => w.id === view.id)) continue
+      if (view.state !== 'finished') await agentCall('kill', { agent: view.id })
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const removed = await agentCall('rm', { agent: view.id })
+        if (removed.status !== 409) break
+        await new Promise((resolve) => setTimeout(resolve, 250))
+      }
+      await gone(view.id)
+      app.log.info({ agent: view.id, role: service.get(view.id) }, 'a service agent left behind was ended')
+    }
+  }
+  sweep().catch((err: unknown) => {
+    app.log.warn({ err }, 'the service agents left behind could not be ended')
+  })
+
   app.addHook('onClose', async () => {
-    // A service agent left at work would go on with nobody to take its answer.
-    for (const worker of workers) await worker.end()
+    sweeping = false
+    // A service agent left at work would go on with nobody to take its answer. Its program is ended through
+    // herdr-core itself: the server's own routes answer 503 from the moment it closes. terminals still lists it as
+    // finished; the next start forgets it (sweep).
+    for (const worker of workers) {
+      try {
+        await terminals.call('terminal.kill', { terminal: worker.terminal })
+      } catch (err) {
+        app.log.warn({ err, agent: worker.id }, 'a service agent could not be ended')
+      }
+      await gone(worker.id)
+    }
+    workers.clear()
     stop()
     await watch.stop()
     await tools.close()

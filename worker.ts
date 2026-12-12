@@ -28,6 +28,8 @@ export interface TurnResult {
 export interface Worker {
   /** The agent's id in terminals. */
   id: string
+  /** The herdr-core terminal its program runs in. */
+  terminal: string
   /** Sends a prompt and waits for the turn to end. Rejects when it takes longer than `timeoutMs` (the turn is then
    * cancelled), when the agent ends, or when terminals refuses the prompt. One prompt at a time. */
   prompt(text: string, options?: { timeoutMs?: number }): Promise<TurnResult>
@@ -71,6 +73,7 @@ export async function startWorker(deps: WorkerDeps, start: WorkerStart): Promise
   if (started.status !== 200 || view === undefined || typeof view.id !== 'string')
     throw new Error(`the agent could not be started: ${messageOf(started)}`)
   const id = view.id
+  const terminal = typeof view.terminal === 'string' ? view.terminal : ''
 
   // The turn that is waited for: settled by the agent's events.
   let waiting: { resolve: (stopReason: string) => void; reject: (err: Error) => void } | undefined
@@ -122,6 +125,7 @@ export async function startWorker(deps: WorkerDeps, start: WorkerStart): Promise
   let ended = false
   return {
     id,
+    terminal,
 
     async prompt(text, options = {}) {
       if (ended) throw new Error('the agent has ended')

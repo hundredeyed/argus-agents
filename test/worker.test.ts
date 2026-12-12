@@ -88,6 +88,7 @@ test('a worker starts the agent as its role says, and a refused start rejects wi
   const s = setup()
   const worker = await startWorker(s.deps, START)
   assert.equal(worker.id, 'w1')
+  assert.equal(worker.terminal, 't1')
   assert.deepEqual(s.calls[0], { verb: 'start', body: START })
   const refused = setup()
   refused.refuseStart()

@@ -1,7 +1,7 @@
 # argus-agents
 
 The `agents` module of [Argus](https://github.com/hundredeyed/argus), a tiny server for AI, built like vim. Version
-0.3.1; it works with Argus ^0.2.2 and needs Postgres and [terminals](https://github.com/hundredeyed/argus-terminals)
+0.3.2; it works with Argus ^0.2.2 and needs Postgres and [terminals](https://github.com/hundredeyed/argus-terminals)
 ^0.2.5.
 
 What AI agents may do in Argus. Profiles of rights (a level, `none`, `read` or `write`, on each module, and rights
