@@ -237,6 +237,9 @@ test('roles are made, listed, kept as the operator changed them, and deleted', n
   const profilesThen = (await get(app, '/api/agents/profiles')).json().profiles as { name: string; modules: unknown }[]
   assert.deepEqual(profilesThen.find((p) => p.name === roleName)?.modules, { memory: 'read' })
 
+  const one = await get(app, `/api/agents/roles/${roleName}`)
+  assert.deepEqual([one.statusCode, one.json().options, one.json().name], [200, { model: 'sonnet' }, roleName])
+  assert.equal((await get(app, '/api/agents/roles/no-such-role')).statusCode, 404)
   const listed = (await get(app, '/api/agents/roles')).json().roles as { name: string }[]
   assert.ok(listed.some((r) => r.name === roleName))
   assert.equal((await send(app, 'DELETE', `/roles/${roleName}`)).statusCode, 204)

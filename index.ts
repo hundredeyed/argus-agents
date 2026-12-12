@@ -808,6 +808,22 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     () => roles(app.pg).then((found) => ({ roles: found })),
   )
 
+  // GET /api/agents/roles/:name
+  app.get(
+    '/roles/:name',
+    {
+      schema: {
+        description: 'One role, as GET /roles lists it.',
+        params: NameParams,
+        response: { 200: RoleSchema, 404: Refusal },
+      },
+    },
+    async (request, reply) => {
+      const found = await role(app.pg, request.params.name)
+      return found ?? reply.code(404).send(notFound(`no role "${request.params.name}"`))
+    },
+  )
+
   // PUT /api/agents/roles/:name
   app.put(
     '/roles/:name',

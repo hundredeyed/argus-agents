@@ -174,7 +174,7 @@ What an agent does with its tools, in its own words: "call `argus_endpoints`" li
 `argus_call` with `{ "method": "GET", "path": "/api/gitlab/mrs" }` reads the merge requests;
 `peer_prompt` with `{ "agent": "builder", "text": "Run the tests." }` hands work over.
 
-A role, with the model its agents use (`GET /api/agents/roles` lists them, `DELETE /api/agents/roles/<name>`
+A role, with the model its agents use (`GET /api/agents/roles` lists them, `GET /api/agents/roles/<name>` answers one, `DELETE /api/agents/roles/<name>`
 deletes one):
 
 ```sh
