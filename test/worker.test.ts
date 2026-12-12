@@ -81,7 +81,14 @@ function setup() {
   }
 }
 
-const START = { kind: 'claude', cwd: '/w', name: 'digester-abc', options: { model: 'haiku' }, instructions: 'Digest.' }
+const START = {
+  kind: 'claude',
+  cwd: '/tmp',
+  name: 'digester-abc',
+  workspace: 'claude-1',
+  options: { model: 'haiku' },
+  instructions: 'Digest.',
+}
 const soon = () => new Promise((resolve) => setImmediate(resolve))
 
 test('a worker starts the agent as its role says, and a refused start rejects with the reason', async () => {

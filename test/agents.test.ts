@@ -208,6 +208,7 @@ test('roles are made, listed, kept as the operator changed them, and deleted', n
     kind: 'claude',
     cwd: null,
     mode: null,
+    workspace: null,
     options: { model: 'haiku' },
     profile: roleName,
     instructions: 'Digest.',

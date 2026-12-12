@@ -202,7 +202,8 @@ const roleExample = {
   description: 'Reads new journal entries and writes what is worth keeping into the memory.',
   kind: 'claude',
   cwd: null,
-  mode: null,
+  mode: 'default',
+  workspace: null,
   options: { model: 'haiku' },
   profile: 'dreaming',
   instructions: 'You keep the memory of this server...',
@@ -226,6 +227,12 @@ const RoleSchema = Type.Object(
     kind: Type.String({ description: "An adapter of terminals' settings: claude, codex, grok, ..." }),
     cwd: Nullable(Type.String({ description: "The folder its agents run in; null: the role's own under serviceDir." })),
     mode: Nullable(Type.String({ description: 'A mode the agent offers; null: the one terminals gives the kind.' })),
+    workspace: Nullable(
+      Type.String({
+        description:
+          "A running hvm workspace its agents run in (their cwd is then a folder of it, /tmp when none is named); null: where terminals runs the kind's agents by itself.",
+      }),
+    ),
     options: RoleOptions,
     profile: Type.String({ description: 'The profile of rights its agents are given.' }),
     instructions: Type.String({ description: "Added to its agents' system prompt." }),
@@ -241,6 +248,7 @@ const RoleBody = Type.Object(
     kind: Type.String({ minLength: 1, maxLength: 50 }),
     cwd: Type.Optional(Nullable(Type.String({ minLength: 1, maxLength: 4096 }))),
     mode: Type.Optional(Nullable(Type.String({ minLength: 1, maxLength: 100 }))),
+    workspace: Type.Optional(Nullable(Type.String({ pattern: '^[a-z0-9]([a-z0-9-]{0,29}[a-z0-9])?$' }))),
     options: RoleOptions,
     profile: Type.String({ pattern: NAME }),
     instructions: Type.String({ maxLength: 200_000, default: '' }),
@@ -307,10 +315,11 @@ const AuditParams = Type.Object(
 )
 
 /** A role and, when there is no profile of its name yet, the rights that profile is made with. */
-export interface RoleDefault extends Omit<RoleSpec, 'cwd' | 'mode'> {
+export interface RoleDefault extends Omit<RoleSpec, 'cwd' | 'mode' | 'workspace'> {
   name: string
   cwd?: string | null
   mode?: string | null
+  workspace?: string | null
   modules: Record<string, Level>
 }
 
@@ -449,8 +458,9 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
   const startIn = async (name: string, options: { name?: string } = {}): Promise<Worker> => {
     const as = await role(app.pg, name)
     if (as === null) throw Object.assign(new Error(`no role "${name}"`), notFound(`no role "${name}"`))
-    const cwd = as.cwd ?? path.join(serviceDir, as.name)
-    if (as.cwd === null) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    // In a workspace the folder is the workspace's: /tmp is there in any. Here it is the role's own, made if need be.
+    const cwd = as.cwd ?? (as.workspace === null ? path.join(serviceDir, as.name) : '/tmp')
+    if (as.cwd === null && as.workspace === null) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 })
     const agentName = options.name ?? `${as.name}-${crypto.randomBytes(3).toString('hex')}`
     if (starting.has(agentName)) throw new Error(`an agent named "${agentName}" is being started already`)
     starting.set(agentName, as)
@@ -470,6 +480,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
           cwd,
           name: agentName,
           mode: as.mode ?? undefined,
+          workspace: as.workspace ?? undefined,
           options: as.options,
           instructions: as.instructions,
         },
@@ -887,6 +898,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
         kind: request.body.kind,
         cwd: request.body.cwd ?? null,
         mode: request.body.mode ?? null,
+        workspace: request.body.workspace ?? null,
         options: request.body.options,
         profile: request.body.profile,
         instructions: request.body.instructions,
@@ -914,12 +926,17 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
 
   return {
     roles: () => roles(app.pg),
-    async keepRole({ name, modules, cwd, mode, ...spec }) {
+    async keepRole({ name, modules, cwd, mode, workspace, ...spec }) {
       await keepProfile(app.pg, spec.profile, spec.description, {
         modules,
         peers: { read: [], prompt: [], readableBy: [], promptableBy: [] },
       })
-      return putRole(app.pg, name, { ...spec, cwd: cwd ?? null, mode: mode ?? null }, true)
+      return putRole(
+        app.pg,
+        name,
+        { ...spec, cwd: cwd ?? null, mode: mode ?? null, workspace: workspace ?? null },
+        true,
+      )
     },
     start: startIn,
     serviceAgents: () => serviceAgents(app.pg),

@@ -54,7 +54,9 @@ would either get that token or nothing, and nobody would know afterwards what an
   told nothing new, though its tools answer by the new rights at once.
 
 - **Role**: an agent the server itself starts for a task of a module, instead of a person (0.3.0): `{ name,
-  description, kind, cwd, mode, options, profile, instructions }`. `kind` is an adapter of `terminals` (`claude`,
+  description, kind, cwd, mode, workspace, options, profile, instructions }`. `workspace` (0.3.3) is a running hvm
+  workspace its agents run in, for a server whose agent programs and logins are only inside one; their `cwd` is then a
+  folder of that workspace (`/tmp` when the role names none). `kind` is an adapter of `terminals` (`claude`,
   `codex`, `grok`), `options` the agent's session settings by option id (`{ "model": "haiku" }`), `profile` the
   profile of rights its agents are given, `instructions` text added to their system prompt, `cwd` the folder they run
   in (`null`: a folder of the role's name under `serviceDir`). A module that needs such an agent makes its role, and
@@ -191,6 +193,7 @@ curl -s -X PUT -H "Authorization: Bearer $(argus token)" -H 'content-type: appli
   "kind": "claude",
   "cwd": null,
   "mode": null,
+  "workspace": null,
   "options": { "model": "sonnet" },
   "profile": "dreaming",
   "instructions": "You are a service agent of this Argus server...",
@@ -303,7 +306,7 @@ Postgres, schema `agents`, created at the module's start if missing (under an ad
 - `agents.profiles`: `name`, `description`, `rights` (jsonb: `modules`, `peers`), `is_default` (true for one at
   most), `created_at`, `updated_at`.
 - `agents.assignments`: `agent` (its id), `profile`, `overrides` (jsonb), `updated_at`.
-- `agents.roles`: `name`, `description`, `kind`, `cwd`, `mode`, `options` (jsonb), `profile`, `instructions`,
+- `agents.roles`: `name`, `description`, `kind`, `cwd`, `mode`, `workspace`, `options` (jsonb), `profile`, `instructions`,
   `created_at`, `updated_at`.
 - `agents.service`: `agent` (its id), `role`, `started_at`, `ended_at`: the agents started in roles. Nothing deletes
   these rows.

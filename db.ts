@@ -55,6 +55,8 @@ export async function prepare(pg: Pg): Promise<void> {
       created_at timestamptz not null default now(),
       updated_at timestamptz not null default now()
     )`)
+    // The hvm workspace a role's agents run in (0.3.3); null: where the kind's agents run by themselves.
+    await client.query('alter table agents.roles add column if not exists workspace text')
     // The agents started in a role: which role, and when the task that started it was over.
     await client.query(`create table if not exists agents.service (
       agent text primary key,
@@ -286,6 +288,8 @@ export interface RoleSpec {
   cwd: string | null
   // A mode the agent offers; null: the one terminals gives the kind.
   mode: string | null
+  // A running hvm workspace to run the agent in; null: where terminals runs the kind's agents by itself.
+  workspace: string | null
   // The agent's session settings by option id: model, effort, ...
   options: Record<string, string | boolean>
   // The profile of rights the agent is given.
@@ -306,6 +310,7 @@ interface RoleRow {
   kind: string
   cwd: string | null
   mode: string | null
+  workspace: string | null
   options: Record<string, string | boolean>
   profile: string
   instructions: string
@@ -319,6 +324,7 @@ const toRole = (row: RoleRow): Role => ({
   kind: row.kind,
   cwd: row.cwd,
   mode: row.mode,
+  workspace: row.workspace,
   options: row.options,
   profile: row.profile,
   instructions: row.instructions,
@@ -340,14 +346,14 @@ export async function role(pg: Pg, name: string): Promise<Role | null> {
 /** Makes or replaces a role; with `keep`, one that is there stays as it is. */
 export async function putRole(pg: Pg, name: string, spec: RoleSpec, keep = false): Promise<Role> {
   const { rows } = await pg.query<RoleRow>(
-    `insert into agents.roles (name, description, kind, cwd, mode, options, profile, instructions)
-     values ($1, $2, $3, $4, $5, $6, $7, $8)
+    `insert into agents.roles (name, description, kind, cwd, mode, options, profile, instructions, workspace)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
      on conflict (name) do update set ${
        keep
          ? 'name = excluded.name'
          : `description = excluded.description, kind = excluded.kind, cwd = excluded.cwd, mode = excluded.mode,
             options = excluded.options, profile = excluded.profile, instructions = excluded.instructions,
-            updated_at = now()`
+            workspace = excluded.workspace, updated_at = now()`
      }
      returning *`,
     [
@@ -359,6 +365,7 @@ export async function putRole(pg: Pg, name: string, spec: RoleSpec, keep = false
       JSON.stringify(spec.options),
       spec.profile,
       spec.instructions,
+      spec.workspace,
     ],
   )
   const [row] = rows

@@ -42,6 +42,7 @@ export interface WorkerStart {
   cwd: string
   name: string
   mode?: string | undefined
+  workspace?: string | undefined
   options?: Record<string, string | boolean> | undefined
   instructions?: string | undefined
 }
@@ -66,6 +67,7 @@ export async function startWorker(deps: WorkerDeps, start: WorkerStart): Promise
     cwd: start.cwd,
     name: start.name,
     ...(start.mode !== undefined && { mode: start.mode }),
+    ...(start.workspace !== undefined && { workspace: start.workspace }),
     ...(start.options !== undefined && Object.keys(start.options).length > 0 && { options: start.options }),
     ...(start.instructions !== undefined && start.instructions !== '' && { instructions: start.instructions }),
   })
