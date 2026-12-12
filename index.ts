@@ -2,6 +2,11 @@
 // needing to agree), which profile each agent has, an audit of everything agents did, and the tools that give agents
 // that access over MCP-over-ACP (served through the terminals module, so a remote agent needs no network path to
 // Argus and never holds its token). None of this module's routes is open to agents: an agent cannot change its rights.
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
 import { Type, type Static, type TSchema } from '@fastify/type-provider-typebox'
 import type { ArgusModule } from 'argus'
 
@@ -13,19 +18,32 @@ import {
   deleteAssignment,
   defaultProfile,
   deleteProfile,
+  deleteRole,
+  keepProfile,
   prepare,
   profile,
   profiles,
   putAssignment,
   putProfile,
+  putRole,
   record,
+  role,
+  roles,
+  serviceAgents,
+  serviceEnded,
+  serviceStarted,
   setDefault,
 } from './db.ts'
-import type { AuditEntry, Profile } from './db.ts'
+import type { AuditEntry, Profile, Role, RoleSpec } from './db.ts'
 import { onNewAgents } from './fresh.ts'
 import { gateway } from './gateway.ts'
 import { mayPrompt, mayRead, merge } from './rights.ts'
-import type { Party, Rights } from './rights.ts'
+import type { Level, Party, Rights } from './rights.ts'
+import { startWorker } from './worker.ts'
+import type { Worker } from './worker.ts'
+
+export type { Role, RoleSpec } from './db.ts'
+export type { TurnResult, Worker } from './worker.ts'
 
 const NAME = '^[a-z][a-z0-9_-]{0,63}$'
 const SELECTOR = '^(\\*|agent:.{1,200}|id:.{1,200}|profile:[a-z][a-z0-9_-]{0,63})$'
@@ -57,6 +75,15 @@ export const settings = Type.Object(
       description:
         "How long the list of the routes open to agents (the modules' schema.agent) is kept before it is read again.",
     }),
+    serviceDir: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 1000,
+        description:
+          "Where the agents of roles run when their role names no folder: each role's in a folder of its name here. Default: $XDG_STATE_HOME/argus-service, else ~/.local/state/argus-service.",
+        examples: ['/var/lib/argus-service'],
+      }),
+    ),
   },
   { additionalProperties: false },
 )
@@ -150,6 +177,9 @@ const AgentRow = Type.Object(
     profile: Nullable(Type.String({ description: 'Its profile; null: none, so it may do nothing.' })),
     assigned: Type.Boolean({ description: 'It was given a profile (by hand, or the default one when it was made).' }),
     overrides: OverridesSchema,
+    role: Nullable(
+      Type.String({ description: 'The role the server started it in, for a task of its own; null: a person did.' }),
+    ),
   },
   {
     examples: [
@@ -161,8 +191,63 @@ const AgentRow = Type.Object(
         profile: 'reviewer',
         assigned: true,
         overrides: {},
+        role: null,
       },
     ],
+  },
+)
+
+const roleExample = {
+  name: 'dreaming',
+  description: 'Reads new journal entries and writes what is worth keeping into the memory.',
+  kind: 'claude',
+  cwd: null,
+  mode: null,
+  options: { model: 'haiku' },
+  profile: 'dreaming',
+  instructions: 'You keep the memory of this server...',
+  createdAt: '2026-12-12T10:00:00.000Z',
+  updatedAt: '2026-12-12T10:00:00.000Z',
+}
+
+const RoleOptions = Type.Record(
+  Type.String({ minLength: 1, maxLength: 100 }),
+  Type.Union([Type.String({ maxLength: 200 }), Type.Boolean()]),
+  {
+    default: {},
+    description: "The agent's session settings by option id, as the agent offers them: model, effort, ...",
+  },
+)
+
+const RoleSchema = Type.Object(
+  {
+    name: Type.String(),
+    description: Type.String(),
+    kind: Type.String({ description: "An adapter of terminals' settings: claude, codex, grok, ..." }),
+    cwd: Nullable(Type.String({ description: "The folder its agents run in; null: the role's own under serviceDir." })),
+    mode: Nullable(Type.String({ description: 'A mode the agent offers; null: the one terminals gives the kind.' })),
+    options: RoleOptions,
+    profile: Type.String({ description: 'The profile of rights its agents are given.' }),
+    instructions: Type.String({ description: "Added to its agents' system prompt." }),
+    createdAt: Type.String(),
+    updatedAt: Type.String(),
+  },
+  { examples: [roleExample] },
+)
+
+const RoleBody = Type.Object(
+  {
+    description: Type.String({ maxLength: 500, default: '' }),
+    kind: Type.String({ minLength: 1, maxLength: 50 }),
+    cwd: Type.Optional(Nullable(Type.String({ minLength: 1, maxLength: 4096 }))),
+    mode: Type.Optional(Nullable(Type.String({ minLength: 1, maxLength: 100 }))),
+    options: RoleOptions,
+    profile: Type.String({ pattern: NAME }),
+    instructions: Type.String({ maxLength: 200_000, default: '' }),
+  },
+  {
+    additionalProperties: false,
+    examples: [{ kind: 'claude', options: { model: 'haiku' }, profile: 'dreaming' }],
   },
 )
 
@@ -221,11 +306,28 @@ const AuditParams = Type.Object(
   { additionalProperties: false },
 )
 
+/** A role and, when there is no profile of its name yet, the rights that profile is made with. */
+export interface RoleDefault extends Omit<RoleSpec, 'cwd' | 'mode'> {
+  name: string
+  cwd?: string | null
+  mode?: string | null
+  modules: Record<string, Level>
+}
+
 export interface AgentsApi {
   // An agent's profile and rights (its profile's, with its overrides), by its id.
   rightsOf(agent: string): Promise<{ profile: string | null; rights: Rights }>
   profiles(): Promise<Profile[]>
   audit(query?: { agent?: string; tool?: string; since?: string; limit?: number }): Promise<AuditEntry[]>
+  // The roles: the agents the server may start itself for a task.
+  roles(): Promise<Role[]>
+  // Makes a role, and the profile it names, when they are not there; what the operator made or changed stays.
+  keepRole(role: RoleDefault): Promise<Role>
+  // Starts an agent in a role and answers a worker over it: prompt() and end(). Rejects when there is no such role
+  // or terminals refuses the start.
+  start(role: string): Promise<Worker>
+  // The role of every agent ever started in one, by the agent's id: which conversations are the server's own.
+  serviceAgents(): Promise<Map<string, string>>
 }
 
 declare module 'argus' {
@@ -305,15 +407,95 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       app.log.warn({ err, agent: id }, 'a new agent could not be given the default profile')
     }
   })
+  // The agents being started in a role, by the name they are started under: such an agent is given its role's
+  // profile at first sight, before its instructions (the modules it reaches) are read.
+  const starting = new Map<string, Role>()
   const stop = terminals.agents.serveMcp(
     Object.assign(tools.serve, {
       async instructions(agent: AgentView) {
         await watch.assigned(agent.id)
+        const as = starting.get(agent.name)
+        if (as !== undefined) await putAssignment(app.pg, agent.id, as.profile, {})
         return tools.instructions(agent)
       },
     }),
   )
+  const serviceDir =
+    config.serviceDir ??
+    path.join(
+      process.env.XDG_STATE_HOME === undefined || process.env.XDG_STATE_HOME === ''
+        ? path.join(os.homedir(), '.local', 'state')
+        : process.env.XDG_STATE_HOME,
+      'argus-service',
+    )
+  const workers = new Set<Worker>()
+  const startIn = async (name: string): Promise<Worker> => {
+    const as = await role(app.pg, name)
+    if (as === null) throw Object.assign(new Error(`no role "${name}"`), notFound(`no role "${name}"`))
+    const cwd = as.cwd ?? path.join(serviceDir, as.name)
+    if (as.cwd === null) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    const agentName = `${as.name}-${crypto.randomBytes(3).toString('hex')}`
+    starting.set(agentName, as)
+    let worker: Worker
+    try {
+      worker = await startWorker(
+        {
+          call: async (verb, body) => {
+            const answer = await app.argus.inject({
+              method: 'POST',
+              url: `/api/terminals/agent.${verb}`,
+              payload: JSON.stringify(body),
+              headers: { 'content-type': 'application/json' },
+            })
+            let parsed: unknown = null
+            try {
+              parsed = JSON.parse(answer.body)
+            } catch {
+              // not JSON: the status says it
+            }
+            return { status: answer.statusCode, body: parsed }
+          },
+          get: (id, from) => terminals.agents.get(id, from),
+          subscribe: (listener) => terminals.agents.subscribe(listener),
+          warn: (fields, message) => {
+            app.log.warn(fields, message)
+          },
+        },
+        {
+          kind: as.kind,
+          cwd,
+          name: agentName,
+          mode: as.mode ?? undefined,
+          options: as.options,
+          instructions: as.instructions,
+        },
+      )
+    } finally {
+      starting.delete(agentName)
+    }
+    // Again, for an agent whose adapter takes no tools (its instructions were never asked for).
+    await putAssignment(app.pg, worker.id, as.profile, {})
+    await serviceStarted(app.pg, worker.id, as.name)
+    app.log.info({ agent: worker.id, role: as.name }, 'a service agent was started')
+    workers.add(worker)
+    return {
+      id: worker.id,
+      prompt: (text, options) => worker.prompt(text, options),
+      async end() {
+        workers.delete(worker)
+        await worker.end()
+        // Its rights go with it; that it was a service agent stays known (agents.service).
+        await deleteAssignment(app.pg, worker.id).catch(() => false)
+        await serviceEnded(app.pg, worker.id).catch((err: unknown) => {
+          app.log.warn({ err, agent: worker.id }, "a service agent's end could not be recorded")
+        })
+      },
+    }
+  }
+
   app.addHook('onClose', async () => {
+    // A service agent left at work would go on with nobody to take its answer.
+    for (const worker of workers) await worker.end()
     stop()
     await watch.stop()
     await tools.close()
@@ -415,6 +597,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
                       profile: 'reviewer',
                       assigned: true,
                       overrides: {},
+                      role: null,
                     },
                   ],
                 },
@@ -427,6 +610,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     async () => {
       const live = terminals.agents.list()
       const given = await assignments(app.pg)
+      const service = await serviceAgents(app.pg)
       const rows = []
       for (const view of live) {
         const { name, assigned, overrides } = await profileOf(view.id)
@@ -438,6 +622,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
           profile: name,
           assigned,
           overrides,
+          role: service.get(view.id) ?? null,
         })
       }
       for (const a of given) {
@@ -450,6 +635,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
           profile: a.profile,
           assigned: true,
           overrides: a.overrides,
+          role: service.get(a.agent) ?? null,
         })
       }
       return { agents: rows }
@@ -609,7 +795,75 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     (request) => audit(app.pg, request.query).then((entries) => ({ entries })),
   )
 
+  // GET /api/agents/roles
+  app.get(
+    '/roles',
+    {
+      schema: {
+        description:
+          'The roles: the agents the server may start itself for a task of a module (digesting the journal into the memory, say), each with its kind, its settings (the model), its profile of rights and its instructions.',
+        response: { 200: Type.Object({ roles: Type.Array(RoleSchema) }, { examples: [{ roles: [roleExample] }] }) },
+      },
+    },
+    () => roles(app.pg).then((found) => ({ roles: found })),
+  )
+
+  // PUT /api/agents/roles/:name
+  app.put(
+    '/roles/:name',
+    {
+      schema: {
+        description:
+          'Makes or replaces a role: which kind of agent is started in it, with which settings (options: the model, the effort), which profile of rights and which instructions. The next agent started in the role has them.',
+        params: NameParams,
+        body: RoleBody,
+        response: { 200: RoleSchema, 404: Refusal },
+      },
+    },
+    async (request, reply) => {
+      if ((await profile(app.pg, request.body.profile)) === null)
+        return reply.code(404).send(notFound(`no profile "${request.body.profile}"`))
+      return putRole(app.pg, request.params.name, {
+        description: request.body.description,
+        kind: request.body.kind,
+        cwd: request.body.cwd ?? null,
+        mode: request.body.mode ?? null,
+        options: request.body.options,
+        profile: request.body.profile,
+        instructions: request.body.instructions,
+      })
+    },
+  )
+
+  // DELETE /api/agents/roles/:name
+  app.delete(
+    '/roles/:name',
+    {
+      schema: {
+        description:
+          'Deletes a role. A module that starts agents in it makes it again, as it first was, at its next start.',
+        params: NameParams,
+        response: { 204: Type.Null({ description: 'Deleted.', examples: [null] }), 404: Refusal },
+      },
+    },
+    async (request, reply) => {
+      if (!(await deleteRole(app.pg, request.params.name)))
+        return reply.code(404).send(notFound(`no role "${request.params.name}"`))
+      return reply.code(204).send(null)
+    },
+  )
+
   return {
+    roles: () => roles(app.pg),
+    async keepRole({ name, modules, cwd, mode, ...spec }) {
+      await keepProfile(app.pg, spec.profile, spec.description, {
+        modules,
+        peers: { read: [], prompt: [], readableBy: [], promptableBy: [] },
+      })
+      return putRole(app.pg, name, { ...spec, cwd: cwd ?? null, mode: mode ?? null }, true)
+    },
+    start: startIn,
+    serviceAgents: () => serviceAgents(app.pg),
     rightsOf,
     profiles: () => profiles(app.pg),
     audit: (query = {}) => audit(app.pg, { ...query, limit: Math.min(query.limit ?? 200, 5000) }),

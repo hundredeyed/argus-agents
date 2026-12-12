@@ -53,6 +53,21 @@ would either get that token or nothing, and nobody would know afterwards what an
   request touches any of them. The list is as the rights were when the session began: an agent given rights later is
   told nothing new, though its tools answer by the new rights at once.
 
+- **Role**: an agent the server itself starts for a task of a module, instead of a person (0.3.0): `{ name,
+  description, kind, cwd, mode, options, profile, instructions }`. `kind` is an adapter of `terminals` (`claude`,
+  `codex`, `grok`), `options` the agent's session settings by option id (`{ "model": "haiku" }`), `profile` the
+  profile of rights its agents are given, `instructions` text added to their system prompt, `cwd` the folder they run
+  in (`null`: a folder of the role's name under `serviceDir`). A module that needs such an agent makes its role, and
+  the role's profile, when they are not there (`keepRole`), and never changes them after: the operator's changes
+  (another model, other instructions, other rights) stay. The `memory` module digests the journal through the role
+  `dreaming`.
+- **Service agent**: an agent started in a role (`start`). It is named `<role>-<six hex digits>`, given the role's
+  profile at first sight (before its instructions are read), prompted by the module that started it, and ended
+  (killed and forgotten by `terminals`, its profile taken away) when the task is over. Nobody watches it, so its
+  permission requests are answered at once: a tool of Argus (`mcp__argus__*`) is allowed, since its rights are
+  checked at the call anyway; any other tool (a shell, a file edit) is refused. `GET /agents` names its role in
+  `role`, and `serviceAgents()` gives every agent ever started in one, so that a module (or a client) can tell the
+  server's own conversations from a person's.
 - **Audit**: one row per tool call: when, which agent (id, name, profile), which tool, on what (`METHOD path`, an
   agent, a module), whether its rights let it, the called route's status, and how long it took.
 
@@ -159,7 +174,47 @@ What an agent does with its tools, in its own words: "call `argus_endpoints`" li
 `argus_call` with `{ "method": "GET", "path": "/api/gitlab/mrs" }` reads the merge requests;
 `peer_prompt` with `{ "agent": "builder", "text": "Run the tests." }` hands work over.
 
-From another module, with `"argus": { "needs": { "modules": { "agents": "^0.1.0" } } }` in its `package.json`:
+A role, with the model its agents use (`GET /api/agents/roles` lists them, `DELETE /api/agents/roles/<name>`
+deletes one):
+
+```sh
+curl -s -X PUT -H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' \
+  -d '{"kind":"claude","options":{"model":"sonnet"},"profile":"dreaming","instructions":"You are a service agent of this Argus server..."}' \
+  http://127.0.0.1:7700/api/agents/roles/dreaming
+```
+
+```json
+{
+  "name": "dreaming",
+  "description": "",
+  "kind": "claude",
+  "cwd": null,
+  "mode": null,
+  "options": { "model": "sonnet" },
+  "profile": "dreaming",
+  "instructions": "You are a service agent of this Argus server...",
+  "createdAt": "2026-12-12T10:00:00.000Z",
+  "updatedAt": "2026-12-12T22:10:00.000Z"
+}
+```
+
+From another module, with `"argus": { "needs": { "modules": { "agents": "^0.3.0" } } }` in its `package.json`, an
+agent for a task:
+
+```ts
+await agents.keepRole({
+  name: 'dreaming', description: 'Digests the journal.', kind: 'claude', options: { model: 'haiku' },
+  profile: 'dreaming', instructions: 'You are a service agent...', modules: { memory: 'write' },
+})
+const worker = await agents.start('dreaming')
+try {
+  const { stopReason, text } = await worker.prompt('Digest run 17.', { timeoutMs: 600_000 })
+} finally {
+  await worker.end()
+}
+```
+
+And an agent's rights:
 
 ```ts
 const { agents } = app.modules
@@ -182,6 +237,39 @@ audit(query?: { agent?: string; tool?: string; since?: string; limit?: number })
 ```
 
 What `GET /api/agents/profiles` and `GET /api/agents/audit` answer (`limit` defaults to 200, cut to 5,000). Read
+Postgres.
+
+```ts
+roles(): Promise<Role[]>
+keepRole(role: { name: string; description: string; kind: string; cwd?: string | null; mode?: string | null; options: Record<string, string | boolean>; profile: string; instructions: string; modules: Record<string, 'none' | 'read' | 'write'> }): Promise<Role>
+```
+
+`roles()` is what `GET /api/agents/roles` answers. `keepRole()` makes the role, and a profile named `profile` with
+the levels of `modules` (and no rights towards other agents), each only when there is none of that name; it resolves
+to the role as it is kept, which may be the operator's version. Both use Postgres.
+
+```ts
+start(role: string): Promise<Worker>
+interface Worker {
+  id: string
+  prompt(text: string, options?: { timeoutMs?: number }): Promise<{ stopReason: string; text: string }>
+  end(): Promise<void>
+}
+```
+
+Starts an agent in a role and resolves, once its session is open, to a worker over it. Rejects with `statusCode` 404
+when there is no such role, and with `terminals`' words when the start is refused. `prompt()` sends a prompt and
+resolves when the turn ends, with its `stopReason` and what the agent itself said in it (the text of its answers,
+joined); one prompt at a time. It rejects when the turn takes longer than `timeoutMs` (10 minutes by default; the
+turn is then cancelled), when the agent ends, or when `terminals` refuses the prompt. `end()` kills the agent, has
+`terminals` forget it and takes its profile away; it never rejects. Every worker still there is ended when the server
+stops.
+
+```ts
+serviceAgents(): Promise<Map<string, string>>
+```
+
+The role of every agent ever started in one, by the agent's id (which is also its session in the journal). Reads
 Postgres.
 
 ## Events
@@ -212,6 +300,10 @@ Postgres, schema `agents`, created at the module's start if missing (under an ad
 - `agents.profiles`: `name`, `description`, `rights` (jsonb: `modules`, `peers`), `is_default` (true for one at
   most), `created_at`, `updated_at`.
 - `agents.assignments`: `agent` (its id), `profile`, `overrides` (jsonb), `updated_at`.
+- `agents.roles`: `name`, `description`, `kind`, `cwd`, `mode`, `options` (jsonb), `profile`, `instructions`,
+  `created_at`, `updated_at`.
+- `agents.service`: `agent` (its id), `role`, `started_at`, `ended_at`: the agents started in roles. Nothing deletes
+  these rows.
 - `agents.audit`: `id`, `at`, `agent`, `agent_name`, `profile`, `tool`, `target`, `allowed`, `status`, `detail`,
   `ms`; indexes on `(agent, at desc)` and `(at)`. Nothing deletes audit rows.
 
@@ -233,6 +325,9 @@ Everything outlives restarts. The list of routes open to agents is kept in memor
 - Bad input: 400 for a profile name outside `[a-z][a-z0-9_-]{0,63}`, a level other than `none`, `read`, `write`, a
   selector of another form, more than 100 selectors in a list; 404 `AGENTS_NOT_FOUND` for giving an agent a profile
   that does not exist, and for deleting what is not there.
+- A role that names a profile that is not there is refused with 404 `AGENTS_NOT_FOUND`, as is deleting a role that
+  is not there. A service agent that cannot be ended (herdr-core away) is logged as `a service agent could not be
+  ended` and stays in `terminals` until it is removed by hand.
 - An MCP request of another protocol version than `2026-07-28` is answered with MCP's error `-32022`.
 
 ## Security
@@ -242,6 +337,10 @@ through `app.argus.inject`, as the operator: only the routes a profile reaches, 
 modules marked `schema.agent`. Who calls a tool is the ACP connection the request came on, which an agent cannot
 choose; the `sessionId` and `toolCallId` a request names are not trusted. None of this module's own routes is marked:
 an agent cannot read or change profiles, assignments or the audit.
+
+A service agent runs with no person watching: it gets only its role's profile, and every tool that is not Argus's
+is refused it, whatever its mode. Keep a role's profile as narrow as its task. A role's `instructions` and `options`
+are the operator's to set; no agent can read or change roles.
 
 Whoever holds the Argus token can give any agent any profile. A profile's `write` on a module lets its agents do what
 that module's write routes do (merge requests through `glab`, workspaces started and run); give it with care. An agent

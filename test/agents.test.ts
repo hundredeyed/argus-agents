@@ -13,6 +13,7 @@ import { buildServer } from '../../../src/server.ts'
 import { auth, get, needStores, onlyModules, status, testConfig, TOKEN, withStores } from '../../../test/helpers.ts'
 import { fakeHc } from '../../terminals/test/fake-hc.ts'
 import type { FakeHc } from '../../terminals/test/fake-hc.ts'
+import { keepProfile, putRole } from '../db.ts'
 
 const TMP = path.join(import.meta.dirname, '.tmp')
 let apps: FastifyInstance[] = []
@@ -188,4 +189,56 @@ test('profiles are made, listed, given to agents, and what an agent may do is an
   assert.equal((await send(app, 'DELETE', `/profiles/${names.builder}`)).statusCode, 404)
   assert.deepEqual((await get(app, `/api/agents/audit?agent=${ids.lead}`)).json().entries, [])
   assert.equal((await app.inject({ method: 'GET', url: '/api/agents/profiles' })).statusCode, 401)
+})
+
+test('roles are made, listed, kept as the operator changed them, and deleted', needStores, async () => {
+  const { app, names } = await start()
+  const roleName = `digester-${names.lead.slice(5)}`
+  cleanup.push(async () => {
+    await app.pg.query('delete from agents.roles where name = $1', [roleName])
+    await app.pg.query('delete from agents.profiles where name = $1', [roleName])
+  })
+
+  const refused = await send(app, 'PUT', `/roles/${roleName}`, { kind: 'claude', profile: roleName })
+  assert.equal(refused.statusCode, 404, 'a role names a profile that is there')
+
+  // A module makes its role, and the role's profile, when they are not there (what keepRole does).
+  const spec = {
+    description: 'Digests the journal.',
+    kind: 'claude',
+    cwd: null,
+    mode: null,
+    options: { model: 'haiku' },
+    profile: roleName,
+    instructions: 'Digest.',
+  }
+  const none = { read: [], prompt: [], readableBy: [], promptableBy: [] }
+  await keepProfile(app.pg, roleName, spec.description, { modules: { memory: 'write' }, peers: none })
+  const kept = await putRole(app.pg, roleName, spec, true)
+  assert.equal(kept.kind, 'claude')
+  assert.equal(kept.cwd, null)
+  assert.deepEqual(kept.options, { model: 'haiku' })
+  const profilesNow = (await get(app, '/api/agents/profiles')).json().profiles as { name: string; modules: unknown }[]
+  assert.deepEqual(profilesNow.find((p) => p.name === roleName)?.modules, { memory: 'write' })
+
+  // The operator changes the model and the rights; the module's next start puts neither back.
+  const changed = await send(app, 'PUT', `/roles/${roleName}`, {
+    kind: 'claude',
+    options: { model: 'sonnet' },
+    profile: roleName,
+    instructions: 'Digest well.',
+  })
+  assert.equal(changed.statusCode, 200)
+  await send(app, 'PUT', `/profiles/${roleName}`, { modules: { memory: 'read' } })
+  await keepProfile(app.pg, roleName, spec.description, { modules: { memory: 'write' }, peers: none })
+  const again = await putRole(app.pg, roleName, spec, true)
+  assert.deepEqual(again.options, { model: 'sonnet' })
+  assert.equal(again.instructions, 'Digest well.')
+  const profilesThen = (await get(app, '/api/agents/profiles')).json().profiles as { name: string; modules: unknown }[]
+  assert.deepEqual(profilesThen.find((p) => p.name === roleName)?.modules, { memory: 'read' })
+
+  const listed = (await get(app, '/api/agents/roles')).json().roles as { name: string }[]
+  assert.ok(listed.some((r) => r.name === roleName))
+  assert.equal((await send(app, 'DELETE', `/roles/${roleName}`)).statusCode, 204)
+  assert.equal((await send(app, 'DELETE', `/roles/${roleName}`)).statusCode, 404)
 })

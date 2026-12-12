@@ -1,14 +1,16 @@
 # argus-agents
 
 The `agents` module of [Argus](https://github.com/hundredeyed/argus), a tiny server for AI, built like vim. Version
-0.2.0; it works with Argus ^0.2.2 and needs Postgres and [terminals](https://github.com/hundredeyed/argus-terminals)
+0.3.0; it works with Argus ^0.2.2 and needs Postgres and [terminals](https://github.com/hundredeyed/argus-terminals)
 ^0.2.5.
 
 What AI agents may do in Argus. Profiles of rights (a level, `none`, `read` or `write`, on each module, and rights
 towards other agents that both sides must grant), the profile each agent has, an audit of every tool call, and the
 tools themselves: each ACP agent of `terminals` gets an MCP server `argus` over its own ACP connection (MCP-over-ACP),
 with `argus_endpoints` and `argus_call` (the routes its profile reaches, which are the routes their modules marked
-`schema.agent`), and `peers_list`, `peer_history` and `peer_prompt`. An agent never holds the Argus token, and one on
+`schema.agent`), and `peers_list`, `peer_history` and `peer_prompt`. It also keeps roles: agents the server starts
+itself for a task of a module (the memory's digesting agent), each with its kind, model, profile and instructions.
+An agent never holds the Argus token, and one on
 another machine or in a VM needs no network path to Argus.
 
 ## Install

@@ -42,6 +42,26 @@ export async function prepare(pg: Pg): Promise<void> {
     await client.query(
       'create unique index if not exists profiles_default on agents.profiles (is_default) where is_default',
     )
+    // A role: an agent the server itself starts for a task (a kind, its settings, a profile, instructions).
+    await client.query(`create table if not exists agents.roles (
+      name text primary key,
+      description text not null default '',
+      kind text not null,
+      cwd text,
+      mode text,
+      options jsonb not null default '{}',
+      profile text not null,
+      instructions text not null default '',
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now()
+    )`)
+    // The agents started in a role: which role, and when the task that started it was over.
+    await client.query(`create table if not exists agents.service (
+      agent text primary key,
+      role text not null,
+      started_at timestamptz not null default now(),
+      ended_at timestamptz
+    )`)
     await client.query('create index if not exists audit_agent on agents.audit (agent, at desc)')
     await client.query('create index if not exists audit_at on agents.audit (at)')
   })
@@ -255,4 +275,125 @@ export async function audit(pg: Pg, query: AuditQuery): Promise<AuditEntry[]> {
     detail: row.detail,
     ms: row.ms,
   }))
+}
+
+/** What a role's agent is started with. */
+export interface RoleSpec {
+  description: string
+  // An adapter of terminals' settings: claude, codex, grok, ...
+  kind: string
+  // The folder the agent runs in; null: a folder of the role's own under the module's serviceDir.
+  cwd: string | null
+  // A mode the agent offers; null: the one terminals gives the kind.
+  mode: string | null
+  // The agent's session settings by option id: model, effort, ...
+  options: Record<string, string | boolean>
+  // The profile of rights the agent is given.
+  profile: string
+  // Added to the agent's system prompt.
+  instructions: string
+}
+
+export interface Role extends RoleSpec {
+  name: string
+  createdAt: string
+  updatedAt: string
+}
+
+interface RoleRow {
+  name: string
+  description: string
+  kind: string
+  cwd: string | null
+  mode: string | null
+  options: Record<string, string | boolean>
+  profile: string
+  instructions: string
+  created_at: Date
+  updated_at: Date
+}
+
+const toRole = (row: RoleRow): Role => ({
+  name: row.name,
+  description: row.description,
+  kind: row.kind,
+  cwd: row.cwd,
+  mode: row.mode,
+  options: row.options,
+  profile: row.profile,
+  instructions: row.instructions,
+  createdAt: row.created_at.toISOString(),
+  updatedAt: row.updated_at.toISOString(),
+})
+
+export async function roles(pg: Pg): Promise<Role[]> {
+  const { rows } = await pg.query<RoleRow>('select * from agents.roles order by name')
+  return rows.map(toRole)
+}
+
+export async function role(pg: Pg, name: string): Promise<Role | null> {
+  const { rows } = await pg.query<RoleRow>('select * from agents.roles where name = $1', [name])
+  const [row] = rows
+  return row === undefined ? null : toRole(row)
+}
+
+/** Makes or replaces a role; with `keep`, one that is there stays as it is. */
+export async function putRole(pg: Pg, name: string, spec: RoleSpec, keep = false): Promise<Role> {
+  const { rows } = await pg.query<RoleRow>(
+    `insert into agents.roles (name, description, kind, cwd, mode, options, profile, instructions)
+     values ($1, $2, $3, $4, $5, $6, $7, $8)
+     on conflict (name) do update set ${
+       keep
+         ? 'name = excluded.name'
+         : `description = excluded.description, kind = excluded.kind, cwd = excluded.cwd, mode = excluded.mode,
+            options = excluded.options, profile = excluded.profile, instructions = excluded.instructions,
+            updated_at = now()`
+     }
+     returning *`,
+    [
+      name,
+      spec.description,
+      spec.kind,
+      spec.cwd,
+      spec.mode,
+      JSON.stringify(spec.options),
+      spec.profile,
+      spec.instructions,
+    ],
+  )
+  const [row] = rows
+  if (row === undefined) throw new Error('the insert returned no row')
+  return toRole(row)
+}
+
+export async function deleteRole(pg: Pg, name: string): Promise<boolean> {
+  const { rowCount } = await pg.query('delete from agents.roles where name = $1', [name])
+  return (rowCount ?? 0) > 0
+}
+
+/** Makes a profile when there is none of that name; one that is there stays as it is. */
+export async function keepProfile(pg: Pg, name: string, description: string, rights: Rights): Promise<void> {
+  await pg.query(
+    'insert into agents.profiles (name, description, rights) values ($1, $2, $3) on conflict (name) do nothing',
+    [name, description, JSON.stringify(rights)],
+  )
+}
+
+/** Records an agent as started in a role. */
+export async function serviceStarted(pg: Pg, agent: string, roleName: string): Promise<void> {
+  await pg.query(
+    `insert into agents.service (agent, role) values ($1, $2)
+     on conflict (agent) do update set role = excluded.role, started_at = now(), ended_at = null`,
+    [agent, roleName],
+  )
+}
+
+export async function serviceEnded(pg: Pg, agent: string): Promise<void> {
+  await pg.query('update agents.service set ended_at = now() where agent = $1', [agent])
+}
+
+/** The role of every agent ever started in one, by the agent's id. */
+export async function serviceAgents(pg: Pg): Promise<Map<string, string>> {
+  const { rows } = await pg.query<{ agent: string; role: string }>('select agent, role from agents.service')
+  return new Map(rows.map((row) => [row.agent, row.role]))
 }
