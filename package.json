@@ -1,6 +1,6 @@
 {
   "name": "argus-agents",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "description": "AI agents' access to Argus: profiles of rights on modules and on other agents, an audit, and the tools that give agents that access over MCP-over-ACP.",
   "repository": {
@@ -23,10 +23,10 @@
   "argus": {
     "name": "agents",
     "core": "^0.2.2",
-    "updated": "2026-12-12",
+    "updated": "2026-12-13",
     "needs": {
       "modules": {
-        "terminals": "^0.2.8"
+        "terminals": "^0.2.21"
       },
       "stores": [
         "postgres"

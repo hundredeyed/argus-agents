@@ -76,7 +76,7 @@ async function start() {
       postgres: withStores.postgres,
       modules: onlyModules(path.join(import.meta.dirname, '..', '..'), {
         terminals: { socket: fake.socket, reconnectMs: 100 },
-        agents: {},
+        agents: { mcpPort: 0 },
       }),
     }),
     token: TOKEN,
@@ -209,6 +209,7 @@ test('roles are made, listed, kept as the operator changed them, and deleted', n
     cwd: null,
     mode: null,
     workspace: null,
+    keep: null,
     options: { model: 'haiku' },
     profile: roleName,
     instructions: 'Digest.',

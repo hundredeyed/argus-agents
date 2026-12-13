@@ -113,6 +113,10 @@ export interface Gateway {
   // The routes an agent may call now, by its rights.
   reachable(rights: Rights): Promise<Marked[]>
   instructions(agent: AgentView): Promise<string | undefined>
+  // The same, for rights not yet an agent's: what an agent given them would be told.
+  instructionsFor(rights: Rights): Promise<string | undefined>
+  // The MCP server of one calling agent, for a transport other than its ACP connection (HTTP).
+  server(agent: string): McpServer
   close(): Promise<void>
 }
 
@@ -156,8 +160,8 @@ export function gateway(deps: GatewayDeps): Gateway {
 
   // What an agent can reach, a line per module, for the system prompt of its session: without it an agent asked about
   // the operator's money or tasks looks in its other connectors and in files, and never here.
-  const reach = async (agent: AgentView): Promise<string | undefined> => {
-    const { rights } = await deps.party(agent)
+  const reach = async (agent: AgentView): Promise<string | undefined> => reachFor((await deps.party(agent)).rights)
+  const reachFor = async (rights: Rights): Promise<string | undefined> => {
     const { about } = await read()
     const modules = [...new Set((await reachable(rights)).map((route) => route.module))]
     if (modules.length === 0) return undefined
@@ -444,6 +448,8 @@ export function gateway(deps: GatewayDeps): Gateway {
     async instructions(agent) {
       return reach(agent)
     },
+    instructionsFor: reachFor,
+    server: serverFor,
     async serve({ agent, message }) {
       const requestId = str(message.requestId)
       const method = str(message.method)

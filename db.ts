@@ -57,6 +57,20 @@ export async function prepare(pg: Pg): Promise<void> {
     )`)
     // The hvm workspace a role's agents run in (0.3.3); null: where the kind's agents run by themselves.
     await client.query('alter table agents.roles add column if not exists workspace text')
+    // A role whose agent is kept running (0.4.0): the name that agent has; null: its agents are started for a task.
+    await client.query('alter table agents.roles add column if not exists keep text')
+    // The agent kept for such a role.
+    await client.query(`create table if not exists agents.kept (
+      role text primary key,
+      agent text not null,
+      at timestamptz not null default now()
+    )`)
+    // The key by which an agent is known when it asks for its tools over HTTP.
+    await client.query(`create table if not exists agents.keys (
+      agent text primary key,
+      key text not null unique,
+      at timestamptz not null default now()
+    )`)
     // The agents started in a role: which role, and when the task that started it was over.
     await client.query(`create table if not exists agents.service (
       agent text primary key,
@@ -290,6 +304,9 @@ export interface RoleSpec {
   mode: string | null
   // A running hvm workspace to run the agent in; null: where terminals runs the kind's agents by itself.
   workspace: string | null
+  // The name of the one agent of this role that is kept running for the operator to talk to; null: the role's
+  // agents are started for a task and ended after it.
+  keep: string | null
   // The agent's session settings by option id: model, effort, ...
   options: Record<string, string | boolean>
   // The profile of rights the agent is given.
@@ -311,6 +328,7 @@ interface RoleRow {
   cwd: string | null
   mode: string | null
   workspace: string | null
+  keep: string | null
   options: Record<string, string | boolean>
   profile: string
   instructions: string
@@ -325,6 +343,7 @@ const toRole = (row: RoleRow): Role => ({
   cwd: row.cwd,
   mode: row.mode,
   workspace: row.workspace,
+  keep: row.keep,
   options: row.options,
   profile: row.profile,
   instructions: row.instructions,
@@ -346,14 +365,14 @@ export async function role(pg: Pg, name: string): Promise<Role | null> {
 /** Makes or replaces a role; with `keep`, one that is there stays as it is. */
 export async function putRole(pg: Pg, name: string, spec: RoleSpec, keep = false): Promise<Role> {
   const { rows } = await pg.query<RoleRow>(
-    `insert into agents.roles (name, description, kind, cwd, mode, options, profile, instructions, workspace)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    `insert into agents.roles (name, description, kind, cwd, mode, options, profile, instructions, workspace, keep)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      on conflict (name) do update set ${
        keep
          ? 'name = excluded.name'
          : `description = excluded.description, kind = excluded.kind, cwd = excluded.cwd, mode = excluded.mode,
             options = excluded.options, profile = excluded.profile, instructions = excluded.instructions,
-            workspace = excluded.workspace, updated_at = now()`
+            workspace = excluded.workspace, keep = excluded.keep, updated_at = now()`
      }
      returning *`,
     [
@@ -366,6 +385,7 @@ export async function putRole(pg: Pg, name: string, spec: RoleSpec, keep = false
       spec.profile,
       spec.instructions,
       spec.workspace,
+      spec.keep,
     ],
   )
   const [row] = rows
@@ -403,4 +423,36 @@ export async function serviceEnded(pg: Pg, agent: string): Promise<void> {
 export async function serviceAgents(pg: Pg): Promise<Map<string, string>> {
   const { rows } = await pg.query<{ agent: string; role: string }>('select agent, role from agents.service')
   return new Map(rows.map((row) => [row.agent, row.role]))
+}
+
+/** The agent kept for a role; null: none yet. */
+export async function keptFor(pg: Pg, roleName: string): Promise<string | null> {
+  const { rows } = await pg.query<{ agent: string }>('select agent from agents.kept where role = $1', [roleName])
+  return rows[0]?.agent ?? null
+}
+
+export async function setKept(pg: Pg, roleName: string, agent: string): Promise<void> {
+  await pg.query(
+    `insert into agents.kept (role, agent) values ($1, $2)
+     on conflict (role) do update set agent = excluded.agent, at = now()`,
+    [roleName, agent],
+  )
+}
+
+/** The key an agent asks for its tools over HTTP with: made when it has none. */
+export async function keyOf(pg: Pg, agent: string, make: () => string): Promise<string> {
+  const { rows } = await pg.query<{ key: string }>(
+    `insert into agents.keys (agent, key) values ($1, $2)
+     on conflict (agent) do update set agent = excluded.agent returning key`,
+    [agent, make()],
+  )
+  const [row] = rows
+  if (row === undefined) throw new Error('the insert returned no row')
+  return row.key
+}
+
+/** The agent a key was given to; undefined: none. */
+export async function agentOfKey(pg: Pg, key: string): Promise<string | undefined> {
+  const { rows } = await pg.query<{ agent: string }>('select agent from agents.keys where key = $1', [key])
+  return rows[0]?.agent
 }

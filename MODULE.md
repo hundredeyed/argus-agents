@@ -54,7 +54,7 @@ would either get that token or nothing, and nobody would know afterwards what an
   told nothing new, though its tools answer by the new rights at once.
 
 - **Role**: an agent the server itself starts for a task of a module, instead of a person (0.3.0): `{ name,
-  description, kind, cwd, mode, workspace, options, profile, instructions }`. `workspace` (0.3.3) is a running hvm
+  description, kind, cwd, mode, workspace, keep, options, profile, instructions }`. `workspace` (0.3.3) is a running hvm
   workspace its agents run in, for a server whose agent programs and logins are only inside one; their `cwd` is then a
   folder of that workspace (`/tmp` when the role names none). `kind` is an adapter of `terminals` (`claude`,
   `codex`, `grok`), `options` the agent's session settings by option id (`{ "model": "haiku" }`), `profile` the
@@ -63,6 +63,18 @@ would either get that token or nothing, and nobody would know afterwards what an
   the role's profile, when they are not there (`keepRole`), and never changes them after: the operator's changes
   (another model, other instructions, other rights) stay. The `memory` module digests the journal through the role
   `dreaming`.
+- **Kept agent** (0.3.4): a role with `keep` (a name) has one agent of that name that the server keeps running,
+  for the operator to talk to (an assistant): it is started when there is none, and started again with its
+  conversation when its program has ended (looked at once a minute and at the start). It is an agent like any
+  other, with the role's profile: its conversation is kept in the journal, and its permissions are the operator's
+  to answer. Taking `keep` off the role, or deleting the role, stops the keeping; the agent stays until it is
+  removed.
+- **Tools over HTTP** (0.3.4): an agent whose adapter takes MCP servers over HTTP and not over its ACP connection
+  (pi through `pi-acp`, Grok Build) is given the same server `argus` at `http://127.0.0.1:<mcpPort>/mcp`, with a
+  key of its own in the `Authorization` header (made when its session first opens, kept in `agents.keys`). Only an
+  agent on the server's own machine: one elsewhere, or in a VM, cannot reach the loopback address and has no tools.
+  A role's folder (when the role names none) gets an `AGENTS.md` with the role's instructions and the modules its
+  profile reaches: such an adapter takes no system prompt from its client and reads its instructions there.
 - **Service agent**: an agent started in a role (`start`). It is named `<role>-<six hex digits>` unless the module
   that starts it names it, given the role's
   profile at first sight (before its instructions are read), prompted by the module that started it, and ended
@@ -194,6 +206,7 @@ curl -s -X PUT -H "Authorization: Bearer $(argus token)" -H 'content-type: appli
   "cwd": null,
   "mode": null,
   "workspace": null,
+  "keep": null,
   "options": { "model": "sonnet" },
   "profile": "dreaming",
   "instructions": "You are a service agent of this Argus server...",
@@ -292,6 +305,8 @@ Not applicable: the module publishes no events. Read the audit with `audit()` or
 }
 ```
 
+- `mcpPort`: the loopback port of the tools over HTTP (7701). Change it when another program has that port; an
+  agent whose session is open keeps the address it was given, so change it while none of those agents runs.
 - `maxResponseBytes`: the most of a route's answer `argus_call` gives (an agent's context is not free).
 - `historyLimit`: the most entries `peer_history` gives at once.
 - `promptsPerMinute`: how many prompts one agent may send others a minute; it keeps two agents from prompting each
@@ -306,7 +321,9 @@ Postgres, schema `agents`, created at the module's start if missing (under an ad
 - `agents.profiles`: `name`, `description`, `rights` (jsonb: `modules`, `peers`), `is_default` (true for one at
   most), `created_at`, `updated_at`.
 - `agents.assignments`: `agent` (its id), `profile`, `overrides` (jsonb), `updated_at`.
-- `agents.roles`: `name`, `description`, `kind`, `cwd`, `mode`, `workspace`, `options` (jsonb), `profile`, `instructions`,
+- `agents.kept`: `role`, `agent`: the agent kept for a role. `agents.keys`: `agent`, `key`: the key an agent asks
+  for its tools over HTTP with.
+- `agents.roles`: `name`, `description`, `kind`, `cwd`, `mode`, `workspace`, `keep`, `options` (jsonb), `profile`, `instructions`,
   `created_at`, `updated_at`.
 - `agents.service`: `agent` (its id), `role`, `started_at`, `ended_at`: the agents started in roles. Nothing deletes
   these rows.
@@ -334,6 +351,10 @@ Everything outlives restarts. The list of routes open to agents is kept in memor
 - A role that names a profile that is not there is refused with 404 `AGENTS_NOT_FOUND`, as is deleting a role that
   is not there. A service agent that cannot be ended (herdr-core away) is logged as `a service agent could not be
   ended` and stays in `terminals` until it is removed by hand.
+- The port of the tools over HTTP is taken: the module starts, logs `Argus's tools cannot be served over HTTP`, and
+  the agents that take MCP servers only over HTTP have no tools. A request there without a key given to an agent is 401.
+- An agent to keep cannot be started (no such kind, its program missing, herdr-core away): logged as `the agent to
+  keep for a role could not start`, and tried again each minute.
 - An MCP request of another protocol version than `2026-07-28` is answered with MCP's error `-32022`.
 
 ## Security
@@ -347,6 +368,11 @@ an agent cannot read or change profiles, assignments or the audit.
 A service agent runs with no person watching: it gets only its role's profile, and every tool that is not Argus's
 is refused it, whatever its mode. Keep a role's profile as narrow as its task. A role's `instructions` and `options`
 are the operator's to set; no agent can read or change roles.
+
+The tools over HTTP listen on the loopback address only, and a key opens nothing but its own agent's tools, by
+that agent's rights; but any program of the machine that reads `agents.keys`, or the adapter's own files, has the
+key. An agent's key is given to its adapter in the session it opens and is kept by that adapter (pi writes it to a
+file of the session).
 
 Whoever holds the Argus token can give any agent any profile. A profile's `write` on a module lets its agents do what
 that module's write routes do (merge requests through `glab`, workspaces started and run); give it with care. An agent

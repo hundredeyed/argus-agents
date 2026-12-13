@@ -12,6 +12,7 @@ import type { ArgusModule } from 'argus'
 
 import type { AgentView } from '../terminals/index.ts'
 import {
+  agentOfKey,
   assignment,
   assignments,
   audit,
@@ -20,6 +21,8 @@ import {
   deleteProfile,
   deleteRole,
   keepProfile,
+  keptFor,
+  keyOf,
   prepare,
   profile,
   profiles,
@@ -33,10 +36,13 @@ import {
   serviceEnded,
   serviceStarted,
   setDefault,
+  setKept,
 } from './db.ts'
 import type { AuditEntry, Profile, Role, RoleSpec } from './db.ts'
 import { onNewAgents } from './fresh.ts'
 import { gateway } from './gateway.ts'
+import { serveMcpHttp } from './http.ts'
+import type { McpHttp } from './http.ts'
 import { mayPrompt, mayRead, merge } from './rights.ts'
 import type { Level, Party, Rights } from './rights.ts'
 import { startWorker } from './worker.ts'
@@ -74,6 +80,14 @@ export const settings = Type.Object(
       default: 30,
       description:
         "How long the list of the routes open to agents (the modules' schema.agent) is kept before it is read again.",
+    }),
+    mcpPort: Type.Integer({
+      minimum: 0,
+      maximum: 65_535,
+      default: 7701,
+      description:
+        "The port, on the loopback address, where Argus's tools are served over HTTP for the agents whose adapter takes MCP servers only so (pi, Grok Build). 0: any free port, which changes at each start, so an agent that outlives a restart loses its tools until its session is opened again.",
+      examples: [7701],
     }),
     serviceDir: Type.Optional(
       Type.String({
@@ -204,6 +218,7 @@ const roleExample = {
   cwd: null,
   mode: 'default',
   workspace: null,
+  keep: null,
   options: { model: 'haiku' },
   profile: 'dreaming',
   instructions: 'You keep the memory of this server...',
@@ -233,6 +248,12 @@ const RoleSchema = Type.Object(
           "A running hvm workspace its agents run in (their cwd is then a folder of it, /tmp when none is named); null: where terminals runs the kind's agents by itself.",
       }),
     ),
+    keep: Nullable(
+      Type.String({
+        description:
+          "The name of the one agent of this role that the server keeps running, for the operator to talk to: started when it is not there, started again when it has ended. null: the role's agents are started for a task and ended after it.",
+      }),
+    ),
     options: RoleOptions,
     profile: Type.String({ description: 'The profile of rights its agents are given.' }),
     instructions: Type.String({ description: "Added to its agents' system prompt." }),
@@ -249,6 +270,7 @@ const RoleBody = Type.Object(
     cwd: Type.Optional(Nullable(Type.String({ minLength: 1, maxLength: 4096 }))),
     mode: Type.Optional(Nullable(Type.String({ minLength: 1, maxLength: 100 }))),
     workspace: Type.Optional(Nullable(Type.String({ pattern: '^[a-z0-9]([a-z0-9-]{0,29}[a-z0-9])?$' }))),
+    keep: Type.Optional(Nullable(Type.String({ minLength: 1, maxLength: 100 }))),
     options: RoleOptions,
     profile: Type.String({ pattern: NAME }),
     instructions: Type.String({ maxLength: 200_000, default: '' }),
@@ -315,11 +337,12 @@ const AuditParams = Type.Object(
 )
 
 /** A role and, when there is no profile of its name yet, the rights that profile is made with. */
-export interface RoleDefault extends Omit<RoleSpec, 'cwd' | 'mode' | 'workspace'> {
+export interface RoleDefault extends Omit<RoleSpec, 'cwd' | 'mode' | 'workspace' | 'keep'> {
   name: string
   cwd?: string | null
   mode?: string | null
   workspace?: string | null
+  keep?: string | null
   modules: Record<string, Level>
 }
 
@@ -419,6 +442,20 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
   // The agents being started in a role, by the name they are started under: such an agent is given its role's
   // profile at first sight, before its instructions (the modules it reaches) are read.
   const starting = new Map<string, Role>()
+  // The same tools over HTTP, for the agents whose adapter takes MCP servers only so. Without the listener (its
+  // port taken) those agents have no tools; the others are served as before.
+  let overHttp: McpHttp | undefined
+  try {
+    overHttp = await serveMcpHttp(config.mcpPort, {
+      agentOf: (key) => agentOfKey(app.pg, key),
+      server: (agent) => tools.server(agent),
+      warn: (fields, message) => {
+        app.log.warn(fields, message)
+      },
+    })
+  } catch (err) {
+    app.log.warn({ err, port: config.mcpPort }, "Argus's tools cannot be served over HTTP")
+  }
   const stop = terminals.agents.serveMcp(
     Object.assign(tools.serve, {
       async instructions(agent: AgentView) {
@@ -426,6 +463,11 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
         const as = starting.get(agent.name)
         if (as !== undefined) await putAssignment(app.pg, agent.id, as.profile, {})
         return tools.instructions(agent)
+      },
+      async http(agent: AgentView) {
+        if (overHttp === undefined) return undefined
+        const key = await keyOf(app.pg, agent.id, () => crypto.randomBytes(32).toString('base64url'))
+        return { url: overHttp.url, headers: { Authorization: `Bearer ${key}` } }
       },
     }),
   )
@@ -455,12 +497,25 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     return { status: answer.statusCode, body: parsed }
   }
 
+  // The folder a role's agent runs in. In a workspace it is the workspace's: /tmp is there in any. Here it is the
+  // role's own, made if need be, with the role's instructions in AGENTS.md: an adapter that takes no system prompt
+  // from its client (pi) reads its instructions there, as it would a project's.
+  const folderOf = async (as: Role): Promise<string> => {
+    if (as.cwd !== null) return as.cwd
+    if (as.workspace !== null) return '/tmp'
+    const cwd = path.join(serviceDir, as.name)
+    fs.mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    const given = await profile(app.pg, as.profile)
+    const reach = await tools.instructionsFor(merge(given, {})).catch(() => undefined)
+    const words = [as.instructions, reach ?? ''].filter((part) => part !== '').join('\n\n')
+    if (words !== '') fs.writeFileSync(path.join(cwd, 'AGENTS.md'), `${words}\n`, { mode: 0o600 })
+    return cwd
+  }
+
   const startIn = async (name: string, options: { name?: string } = {}): Promise<Worker> => {
     const as = await role(app.pg, name)
     if (as === null) throw Object.assign(new Error(`no role "${name}"`), notFound(`no role "${name}"`))
-    // In a workspace the folder is the workspace's: /tmp is there in any. Here it is the role's own, made if need be.
-    const cwd = as.cwd ?? (as.workspace === null ? path.join(serviceDir, as.name) : '/tmp')
-    if (as.cwd === null && as.workspace === null) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    const cwd = await folderOf(as)
     const agentName = options.name ?? `${as.name}-${crypto.randomBytes(3).toString('hex')}`
     if (starting.has(agentName)) throw new Error(`an agent named "${agentName}" is being started already`)
     starting.set(agentName, as)
@@ -536,6 +591,70 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     app.log.warn({ err }, 'the service agents left behind could not be ended')
   })
 
+  // The roles with an agent to keep (keep: its name): one such agent is there at all times, for the operator to
+  // talk to. Started when there is none, started again (its session loaded) when it has ended. It is an agent like
+  // any other: its conversation is kept, its permissions are the operator's to answer.
+  const tendOne = async (as: Role, name: string): Promise<void> => {
+    const known = await keptFor(app.pg, as.name)
+    const kept = known === null ? undefined : terminals.agents.list().find((a) => a.id === known)
+    if (kept !== undefined && kept.state !== 'finished') return
+    if (kept !== undefined) {
+      const resumed = await agentCall('resume', { agent: kept.id })
+      if (resumed.status === 200) {
+        app.log.info({ agent: kept.id, role: as.name }, 'the agent kept for a role was started again')
+        return
+      }
+      // It cannot be had back: a new one takes its place. Its conversation stays in the journal.
+      app.log.warn({ agent: kept.id, role: as.name, status: resumed.status }, 'the kept agent could not be resumed')
+      await agentCall('rm', { agent: kept.id })
+    }
+    if (starting.has(name)) return
+    starting.set(name, as)
+    try {
+      const started = await agentCall('start', {
+        kind: as.kind,
+        cwd: await folderOf(as),
+        name,
+        ...(as.mode !== null && { mode: as.mode }),
+        ...(as.workspace !== null && { workspace: as.workspace }),
+        ...(Object.keys(as.options).length > 0 && { options: as.options }),
+        ...(as.instructions !== '' && { instructions: as.instructions }),
+      })
+      const body = started.body
+      const view =
+        typeof body === 'object' && body !== null && 'agent' in body && typeof body.agent === 'object'
+          ? body.agent
+          : null
+      const id = view !== null && 'id' in view && typeof view.id === 'string' ? view.id : undefined
+      if (started.status !== 200 || id === undefined) {
+        app.log.warn({ role: as.name, status: started.status, body }, 'the agent to keep for a role could not start')
+        return
+      }
+      await putAssignment(app.pg, id, as.profile, {})
+      await setKept(app.pg, as.name, id)
+      app.log.info({ agent: id, role: as.name, name }, 'the agent kept for a role was started')
+    } finally {
+      starting.delete(name)
+    }
+  }
+  let tending: Promise<void> | undefined
+  const tend = (): Promise<void> => {
+    tending ??= (async () => {
+      await terminals.agents.found()
+      for (const as of await roles(app.pg)) if (as.keep !== null && sweeping) await tendOne(as, as.keep)
+    })()
+      .catch((err: unknown) => {
+        app.log.warn({ err }, 'the kept agents could not be looked after')
+      })
+      .finally(() => {
+        tending = undefined
+      })
+    return tending
+  }
+  const tendTimer = setInterval(() => void tend(), 60_000)
+  tendTimer.unref()
+  void tend()
+
   app.addHook('onClose', async () => {
     sweeping = false
     // A service agent left at work would go on with nobody to take its answer. Its program is ended through
@@ -550,6 +669,9 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       await gone(worker.id)
     }
     workers.clear()
+    clearInterval(tendTimer)
+    await tending
+    await overHttp?.close()
     stop()
     await watch.stop()
     await tools.close()
@@ -899,6 +1021,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
         cwd: request.body.cwd ?? null,
         mode: request.body.mode ?? null,
         workspace: request.body.workspace ?? null,
+        keep: request.body.keep ?? null,
         options: request.body.options,
         profile: request.body.profile,
         instructions: request.body.instructions,
@@ -926,7 +1049,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
 
   return {
     roles: () => roles(app.pg),
-    async keepRole({ name, modules, cwd, mode, workspace, ...spec }) {
+    async keepRole({ name, modules, cwd, mode, workspace, keep, ...spec }) {
       await keepProfile(app.pg, spec.profile, spec.description, {
         modules,
         peers: { read: [], prompt: [], readableBy: [], promptableBy: [] },
@@ -934,7 +1057,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       return putRole(
         app.pg,
         name,
-        { ...spec, cwd: cwd ?? null, mode: mode ?? null, workspace: workspace ?? null },
+        { ...spec, cwd: cwd ?? null, mode: mode ?? null, workspace: workspace ?? null, keep: keep ?? null },
         true,
       )
     },
