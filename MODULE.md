@@ -63,6 +63,15 @@ would either get that token or nothing, and nobody would know afterwards what an
   the role's profile, when they are not there (`keepRole`), and never changes them after: the operator's changes
   (another model, other instructions, other rights) stay. The `memory` module digests the journal through the role
   `dreaming`.
+- **Agents of another server** (0.3.7): with `remotes` in the settings, the peer tools also reach the agents of
+  other Argus servers. `peers_list` lists them with their `server` and an id of the form `<server>/<id>`;
+  `peer_history` and `peer_prompt` take that id, or `<server>/<exact name>`. Such an agent has no profile here: who
+  of this server's agents may read it or prompt it is said by its server's entry in the settings (`readableBy`,
+  `promptableBy`, lists of selectors, empty by default), and the asking agent's own `read` or `prompt` list must
+  name it too (`*` does; a `profile:` selector does not, it has none). A prompt sent there is marked
+  `[from agent "<name>" (<id>) of another Argus server]`. The other server is asked over ssh, on its own machine,
+  with its own token, as its operator: its own profiles and rights play no part, and its agents cannot reach back.
+  A server that cannot be reached shows in `peers_list` as `{ server, unreachable }`.
 - **Kept agent** (0.3.4): a role with `keep` (a name) has one agent of that name that the server keeps running,
   for the operator to talk to (an assistant): it is started when there is none, and started again with its
   conversation when its program has ended (looked at once a minute and at the start). It is an agent like any
@@ -305,6 +314,10 @@ Not applicable: the module publishes no events. Read the audit with `audit()` or
 }
 ```
 
+- `remotes`: the other servers whose agents this server's agents may read or prompt, each `{ name, ssh, url,
+  readableBy, promptableBy }`: `ssh` is how this server's user reaches that machine without a password
+  (`root@10.0.0.5`), `url` where the server listens there (`http://127.0.0.1:7700` when not said), and the two
+  lists say which agents here may read and prompt the agents there (`["profile:io"]`).
 - `tend`: `false` on a server that shares its database with the one that keeps the agents (a second server for a
   try): it then starts no kept agent and writes into no role's folder.
 - `mcpPort`: the loopback port of the tools over HTTP (7701). Change it when another program has that port; an
@@ -350,6 +363,9 @@ Everything outlives restarts. The list of routes open to agents is kept in memor
 - Bad input: 400 for a profile name outside `[a-z][a-z0-9_-]{0,63}`, a level other than `none`, `read`, `write`, a
   selector of another form, more than 100 selectors in a list; 404 `AGENTS_NOT_FOUND` for giving an agent a profile
   that does not exist, and for deleting what is not there.
+- A remote that cannot be reached over ssh, or whose server refuses: `peers_list` says so for that server and lists
+  the rest; `peer_history` and `peer_prompt` of one of its agents answer a refusal with the reason. A remote agent
+  busy with a turn it takes no prompt into: the refusal carries that server's words.
 - A role that names a profile that is not there is refused with 404 `AGENTS_NOT_FOUND`, as is deleting a role that
   is not there. A service agent that cannot be ended (herdr-core away) is logged as `a service agent could not be
   ended` and stays in `terminals` until it is removed by hand.
@@ -366,6 +382,12 @@ through `app.argus.inject`, as the operator: only the routes a profile reaches, 
 modules marked `schema.agent`. Who calls a tool is the ACP connection the request came on, which an agent cannot
 choose; the `sessionId` and `toolCallId` a request names are not trusted. None of this module's own routes is marked:
 an agent cannot read or change profiles, assignments or the audit.
+
+With `remotes`, the server runs `ssh` as its own user to each remote's machine and there `curl` against that
+machine's Argus with its token, to list its agents, read their conversations and send them prompts: on that server
+it acts as the operator, for whichever of its own agents the entry names. An agent named in `promptableBy` can make
+another machine's agents act; an agent named in `readableBy` reads everything said there. What is sent travels as
+base64 inside the script, and only three fixed routes are ever asked.
 
 A service agent runs with no person watching: it gets only its role's profile, and every tool that is not Argus's
 is refused it, whatever its mode. Keep a role's profile as narrow as its task. A role's `instructions` and `options`

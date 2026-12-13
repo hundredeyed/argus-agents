@@ -42,7 +42,11 @@ const view = (id: string, name: string): AgentView =>
     mcp: true,
   }) as unknown as AgentView
 
-async function setup(profiles: Record<string, { profile: string | null; rights: Rights }>, promptsPerMinute = 6) {
+async function setup(
+  profiles: Record<string, { profile: string | null; rights: Rights }>,
+  promptsPerMinute = 6,
+  remote?: GatewayDeps['remote'],
+) {
   const modulesDir = await makeModules({
     shop: {
       code: `export default async (app) => {
@@ -69,6 +73,7 @@ async function setup(profiles: Record<string, { profile: string | null; rights: 
     { kind: 'turn', stopReason: 'end_turn' },
   ]
   const deps: GatewayDeps = {
+    ...(remote !== undefined && { remote }),
     inject: async ({ method, url, payload, agent }) => {
       calledFor.push(`${agent ?? '-'} ${method} ${url}`)
       if (url.startsWith('/api/terminals/')) {
@@ -280,4 +285,94 @@ test("peer tools: only agents both sides allow; a prompt is marked as the sender
     /at most 2 prompts a minute/,
   )
   assert.equal(prompts.length, 2)
+})
+
+// An agent of another server, as the settings' entry of that server makes it: readable by the profile lead,
+// promptable by lead1 alone.
+const far = (id: string, name: string) => ({
+  server: 'work',
+  view: view(id, name),
+  party: {
+    who: { id: `work/${id}`, name, profile: null },
+    rights: { modules: {}, peers: peers({ readableBy: ['profile:lead'], promptableBy: ['id:lead1'] }) },
+  },
+})
+
+test("another server's agents: listed with their server, read and prompted only as its entry in the settings lets", async () => {
+  // The work server lets agents of the profile lead read its agents, and nobody prompt them but lead1 by id.
+  const sent: [string, string, string][] = []
+  let down = false
+  const remote: NonNullable<GatewayDeps['remote']> = {
+    list: async () =>
+      down
+        ? { peers: [], unreachable: [{ server: 'work', reason: 'ssh timed out' }] }
+        : { peers: [far('w1', 'runshield'), far('w2', 'interview')], unreachable: [] },
+    conversation: async (server, id, from) =>
+      [
+        { kind: 'user' as const, text: `hello from ${server}/${id}` },
+        { kind: 'turn' as const, stopReason: 'end_turn' },
+      ].slice(from),
+    prompt: async (server, id, words) => {
+      sent.push([server, id, words])
+      return id === 'w2' ? { status: 409, message: 'the agent is in a turn' } : { status: 200, message: null }
+    },
+  }
+  // Here the lead may prompt any agent that lets it.
+  const profiles = {
+    ...PROFILES,
+    lead1: { ...PROFILES.lead1, rights: { ...PROFILES.lead1.rights, peers: peers({ read: ['*'], prompt: ['*'] }) } },
+  }
+  const { tool, prompts, audits } = await setup(profiles, 6, remote)
+
+  const visible = JSON.parse((await tool('lead1', 'peers_list')).said) as {
+    id: string
+    server?: string
+    canRead: boolean
+    canPrompt: boolean
+  }[]
+  assert.deepEqual(
+    visible.map((v) => [v.id, v.server, v.canRead, v.canPrompt]),
+    [
+      ['build1', undefined, true, true],
+      ['work/w1', 'work', true, true],
+      ['work/w2', 'work', true, true],
+    ],
+  )
+  // An agent the entry does not name sees none of them, and may do nothing with one it names anyway.
+  assert.equal((await tool('build1', 'peers_list')).said, 'No other agent is open to you.')
+  assert.match((await tool('build1', 'peer_history', { agent: 'work/w1' })).said, /you may not read runshield on work/)
+
+  const history = JSON.parse((await tool('lead1', 'peer_history', { agent: 'work/runshield' })).said) as {
+    agent: string
+    server: string
+    entries: { kind: string; text?: string }[]
+  }
+  assert.deepEqual([history.agent, history.server], ['runshield', 'work'])
+  assert.equal(history.entries[0]?.text, 'hello from work/w1')
+
+  assert.equal(
+    (await tool('lead1', 'peer_prompt', { agent: 'work/w1', text: 'Run the tests.' })).said,
+    'sent to runshield on work',
+  )
+  assert.deepEqual(sent, [['work', 'w1', '[from agent "lead" (lead1) of another Argus server]\nRun the tests.']])
+  assert.deepEqual(prompts, [], "nothing went to this server's own terminals")
+  const busy = await tool('lead1', 'peer_prompt', { agent: 'work/interview', text: 'hi' })
+  assert.deepEqual([busy.error, busy.said], [true, 'refused: the agent is in a turn'])
+  assert.match((await tool('lead1', 'peer_history', { agent: 'work/nobody' })).said, /no agent "nobody" on work/)
+  assert.deepEqual(
+    audits.filter((a) => a.tool === 'peer_prompt').map((a) => [a.target, a.allowed, a.status]),
+    [
+      ['work/w1', true, 200],
+      ['work/interview', true, 409],
+    ],
+  )
+
+  // A server that cannot be reached is said so, in the list and when one of its agents is named.
+  down = true
+  const listed = JSON.parse((await tool('lead1', 'peers_list')).said) as { server?: string; unreachable?: string }[]
+  assert.deepEqual(listed.at(-1), { server: 'work', unreachable: 'ssh timed out' })
+  assert.match(
+    (await tool('lead1', 'peer_history', { agent: 'work/w1' })).said,
+    /the server "work" cannot be reached: ssh timed out/,
+  )
 })

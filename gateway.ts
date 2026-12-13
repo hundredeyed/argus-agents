@@ -41,7 +41,24 @@ export interface Answer {
   raw?: Buffer
 }
 
+/** An agent of another server, with what that server's entry in the settings lets this server's agents do. */
+export interface RemotePeer {
+  server: string
+  view: AgentView
+  party: Party
+}
+
+/** The agents of the other servers this one reaches. */
+export interface RemotePeers {
+  // Every reachable server's agents, and the servers that could not be asked, with why.
+  list(): Promise<{ peers: RemotePeer[]; unreachable: { server: string; reason: string }[] }>
+  conversation(server: string, id: string, from: number): Promise<Entry[]>
+  prompt(server: string, id: string, text: string): Promise<{ status: number; message: string | null }>
+}
+
 export interface GatewayDeps {
+  // Other servers' agents, when the settings name any.
+  remote?: RemotePeers
   // Calls a route as the operator (app.argus.inject). `agent` is the id of the agent a module's route is called
   // for: the route is told of it, in the header x-argus-agent, and may answer an agent less than the operator.
   inject(options: { method: string; url: string; payload?: unknown; agent?: string }): Promise<Answer>
@@ -202,6 +219,26 @@ export function gateway(deps: GatewayDeps): Gateway {
     return named.length === 0 ? `no agent "${ref}"` : `more than one agent is named "${ref}": use its id`
   }
 
+  // An agent of another server, named `<server>/<id or exact name>`; undefined: the ref is not of that form.
+  const findRemote = async (ref: string): Promise<RemotePeer | string | undefined> => {
+    const slash = ref.indexOf('/')
+    if (deps.remote === undefined || slash <= 0) return undefined
+    const server = ref.slice(0, slash)
+    const rest = ref.slice(slash + 1)
+    const { peers, unreachable } = await deps.remote.list()
+    const down = unreachable.find((u) => u.server === server)
+    if (down !== undefined) return `the server "${server}" cannot be reached: ${down.reason}`
+    const there = peers.filter((peer) => peer.server === server)
+    if (there.length === 0) return undefined
+    const byId = there.find((peer) => peer.view.id === rest)
+    if (byId !== undefined) return byId
+    const named = there.filter((peer) => peer.view.name === rest)
+    if (named.length === 1 && named[0] !== undefined) return named[0]
+    return named.length === 0
+      ? `no agent "${rest}" on ${server}`
+      : `more than one agent on ${server} is named "${rest}": use its id`
+  }
+
   // The MCP server of one calling agent: its tools close over who it is.
   const serverFor = (callerId: string) => {
     const me = async (): Promise<Party> => {
@@ -340,7 +377,7 @@ export function gateway(deps: GatewayDeps): Gateway {
       'peers_list',
       {
         description:
-          'The other agents you may read (peer_history) or prompt (peer_prompt), as their rights and yours allow: id, name, state, whether busy.',
+          'The other agents you may read (peer_history) or prompt (peer_prompt), as their rights and yours allow: id, name, state, whether busy. An agent of another server has that server in `server` and an id of the form <server>/<id>: name it so in the other two tools.',
         inputSchema: z.object({}),
       },
       async () =>
@@ -361,6 +398,26 @@ export function gateway(deps: GatewayDeps): Gateway {
               canRead,
               canPrompt,
             })
+          }
+          // The agents of other servers, named <server>/<id> everywhere.
+          if (deps.remote !== undefined) {
+            const { peers, unreachable } = await deps.remote.list()
+            for (const peer of peers) {
+              const canRead = mayRead(party, peer.party)
+              const canPrompt = mayPrompt(party, peer.party)
+              if (!canRead && !canPrompt) continue
+              visible.push({
+                id: `${peer.server}/${peer.view.id}`,
+                name: peer.view.name,
+                server: peer.server,
+                kind: peer.view.kind,
+                state: peer.view.state,
+                busy: peer.view.busy,
+                canRead,
+                canPrompt,
+              })
+            }
+            for (const down of unreachable) visible.push({ server: down.server, unreachable: down.reason })
           }
           return {
             result: text(visible.length === 0 ? 'No other agent is open to you.' : visible),
@@ -383,6 +440,21 @@ export function gateway(deps: GatewayDeps): Gateway {
       },
       async ({ agent, from = 0, limit }) =>
         audited('peer_history', agent, async (party) => {
+          const far = await findRemote(agent)
+          if (typeof far === 'string') return { result: refused(far), allowed: false }
+          if (far !== undefined && deps.remote !== undefined) {
+            if (!mayRead(party, far.party))
+              return { result: refused(`you may not read ${far.view.name} on ${far.server}`), allowed: false }
+            const entries = await deps.remote.conversation(far.server, far.view.id, from)
+            const most = Math.min(limit ?? 50, deps.historyLimit)
+            const shown = entries.flatMap((entry, i) => summary(entry, from + i) ?? []).slice(0, most)
+            const last = shown.at(-1)
+            const next = isJson(last) && typeof last.index === 'number' && shown.length === most ? last.index + 1 : null
+            return {
+              result: text({ agent: far.view.name, server: far.server, entries: shown, next }),
+              allowed: true,
+            }
+          }
           const found = find(agent)
           if (typeof found === 'string') return { result: refused(found), allowed: false }
           if (!mayRead(party, await deps.party(found)))
@@ -405,6 +477,29 @@ export function gateway(deps: GatewayDeps): Gateway {
       },
       async ({ agent, text: words }) =>
         audited('peer_prompt', agent, async (party) => {
+          const far = await findRemote(agent)
+          if (typeof far === 'string') return { result: refused(far), allowed: false }
+          if (far !== undefined && deps.remote !== undefined) {
+            if (!mayPrompt(party, far.party))
+              return { result: refused(`you may not prompt ${far.view.name} on ${far.server}`), allowed: false }
+            if (!allowPrompt(callerId))
+              return {
+                result: refused(`at most ${String(deps.promptsPerMinute)} prompts a minute`),
+                allowed: false,
+                detail: 'rate limit',
+              }
+            const from = `[from agent "${party.who.name}" (${party.who.id}) of another Argus server]\n${words}`
+            const delivered = await deps.remote.prompt(far.server, far.view.id, from)
+            if (delivered.status >= 400) {
+              const why = delivered.message ?? `status ${String(delivered.status)}`
+              return { result: refused(why), allowed: true, status: delivered.status, detail: why }
+            }
+            return {
+              result: text(`sent to ${far.view.name} on ${far.server}`),
+              allowed: true,
+              status: delivered.status,
+            }
+          }
           const found = find(agent)
           if (typeof found === 'string') return { result: refused(found), allowed: false }
           if (!mayPrompt(party, await deps.party(found)))

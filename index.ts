@@ -41,8 +41,10 @@ import {
 import type { AuditEntry, Profile, Role, RoleSpec } from './db.ts'
 import { onNewAgents } from './fresh.ts'
 import { gateway } from './gateway.ts'
+import type { RemotePeer, RemotePeers } from './gateway.ts'
 import { serveMcpHttp } from './http.ts'
 import type { McpHttp } from './http.ts'
+import { sshAgents } from './remote.ts'
 import { mayPrompt, mayRead, merge } from './rights.ts'
 import type { Level, Party, Rights } from './rights.ts'
 import { startWorker } from './worker.ts'
@@ -89,6 +91,47 @@ export const settings = Type.Object(
         "The port, on the loopback address, where Argus's tools are served over HTTP for the agents whose adapter takes MCP servers only so (pi, Grok Build). 0: any free port, which changes at each start, so an agent that outlives a restart loses its tools until its session is opened again.",
       examples: [7701],
     }),
+    remotes: Type.Array(
+      Type.Object(
+        {
+          name: Type.String({
+            pattern: '^[a-z][a-z0-9-]{0,31}$',
+            description: 'What the other server is called here: its agents are named <name>/<id> in the peer tools.',
+          }),
+          ssh: Type.String({
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$',
+            maxLength: 200,
+            description:
+              "How this server's user reaches the other server's machine with ssh, without a password: user@host, or a host of the ssh config.",
+          }),
+          url: Type.String({
+            pattern: '^https?://[A-Za-z0-9.:-]+$',
+            maxLength: 200,
+            default: 'http://127.0.0.1:7700',
+            description: 'Where the other server listens on its own machine.',
+          }),
+          readableBy: Type.Array(Type.String({ pattern: SELECTOR }), {
+            maxItems: 100,
+            default: [],
+            description:
+              "Which of this server's agents may read the conversations of that server's agents (selectors).",
+          }),
+          promptableBy: Type.Array(Type.String({ pattern: SELECTOR }), {
+            maxItems: 100,
+            default: [],
+            description: "Which of this server's agents may send that server's agents prompts (selectors).",
+          }),
+        },
+        { additionalProperties: false },
+      ),
+      {
+        maxItems: 10,
+        default: [],
+        description:
+          "Other Argus servers whose agents this server's agents may read or prompt (peers_list, peer_history, peer_prompt), each over ssh to its machine, as that server's operator. Nobody may until readableBy or promptableBy says who.",
+        examples: [[{ name: 'work', ssh: 'root@10.0.0.5', readableBy: ['profile:io'], promptableBy: ['profile:io'] }]],
+      },
+    ),
     tend: Type.Boolean({
       default: true,
       description:
@@ -393,7 +436,62 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     return { who: { id: view.id, name: view.name, profile: name }, rights }
   }
 
+  // The agents of the other servers of the settings. A server's list is asked over ssh, so it is kept a moment:
+  // one peers_list and the peer_history after it make one ask, not two.
+  const REMOTE_LIST_MS = 15_000
+  const far = config.remotes.map((remote) => ({ remote, agents: sshAgents(remote.ssh, remote.url) }))
+  const listed = new Map<string, { at: number; peers: RemotePeer[] }>()
+  const remote: RemotePeers | undefined =
+    far.length === 0
+      ? undefined
+      : {
+          async list() {
+            const peers: RemotePeer[] = []
+            const unreachable: { server: string; reason: string }[] = []
+            for (const { remote: there, agents: its } of far) {
+              const kept = listed.get(there.name)
+              if (kept !== undefined && Date.now() - kept.at < REMOTE_LIST_MS) {
+                peers.push(...kept.peers)
+                continue
+              }
+              try {
+                const found = (await its.list()).map((view) => ({
+                  server: there.name,
+                  view,
+                  // What that server's agents let this server's agents do is the settings' to say: they have no
+                  // profile here, and may themselves do nothing here.
+                  party: {
+                    who: { id: `${there.name}/${view.id}`, name: view.name, profile: null },
+                    rights: {
+                      modules: {},
+                      peers: { read: [], prompt: [], readableBy: there.readableBy, promptableBy: there.promptableBy },
+                    },
+                  },
+                }))
+                listed.set(there.name, { at: Date.now(), peers: found })
+                peers.push(...found)
+              } catch (err) {
+                const reason = err instanceof Error ? err.message : String(err)
+                app.log.warn({ remote: there.name, reason }, "another server's agents could not be listed")
+                unreachable.push({ server: there.name, reason })
+              }
+            }
+            return { peers, unreachable }
+          },
+          conversation: async (server, id, from) => {
+            const its = far.find((f) => f.remote.name === server)
+            if (its === undefined) throw new Error(`no server "${server}"`)
+            return its.agents.conversation(id, from)
+          },
+          prompt: async (server, id, words) => {
+            const its = far.find((f) => f.remote.name === server)
+            if (its === undefined) throw new Error(`no server "${server}"`)
+            return its.agents.prompt(id, words)
+          },
+        }
+
   const tools = gateway({
+    ...(remote !== undefined && { remote }),
     inject: async ({ method, url, payload, agent }) => {
       const answer = await app.argus.inject({
         method,
@@ -893,6 +991,11 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       if (mayRead(me, party)) canRead.push(other.id)
       if (mayPrompt(me, party)) canPrompt.push(other.id)
     }
+    if (remote !== undefined)
+      for (const peer of (await remote.list()).peers) {
+        if (mayRead(me, peer.party)) canRead.push(peer.party.who.id)
+        if (mayPrompt(me, peer.party)) canPrompt.push(peer.party.who.id)
+      }
     return { agent: id, profile: me.who.profile, ...me.rights, routes, canRead, canPrompt }
   }
 
