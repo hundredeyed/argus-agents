@@ -599,6 +599,8 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     const kept = known === null ? undefined : terminals.agents.list().find((a) => a.id === known)
     if (kept !== undefined && kept.state !== 'finished') return
     if (kept !== undefined) {
+      // Its instructions as the role has them now: what it reads when its session is loaded.
+      await folderOf(as)
       const resumed = await agentCall('resume', { agent: kept.id })
       if (resumed.status === 200) {
         app.log.info({ agent: kept.id, role: as.name }, 'the agent kept for a role was started again')
@@ -1015,7 +1017,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     async (request, reply) => {
       if ((await profile(app.pg, request.body.profile)) === null)
         return reply.code(404).send(notFound(`no profile "${request.body.profile}"`))
-      return putRole(app.pg, request.params.name, {
+      const saved = await putRole(app.pg, request.params.name, {
         description: request.body.description,
         kind: request.body.kind,
         cwd: request.body.cwd ?? null,
@@ -1026,6 +1028,10 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
         profile: request.body.profile,
         instructions: request.body.instructions,
       })
+      // The role's own folder carries its instructions (AGENTS.md): what its next agent, or its kept one when it
+      // is next started, reads.
+      await folderOf(saved)
+      return saved
     },
   )
 
