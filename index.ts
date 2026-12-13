@@ -89,6 +89,12 @@ export const settings = Type.Object(
         "The port, on the loopback address, where Argus's tools are served over HTTP for the agents whose adapter takes MCP servers only so (pi, Grok Build). 0: any free port, which changes at each start, so an agent that outlives a restart loses its tools until its session is opened again.",
       examples: [7701],
     }),
+    tend: Type.Boolean({
+      default: true,
+      description:
+        'Whether this server keeps the agents of the roles with keep running. false for a server that shares its database with the one that does (a second server for a try, a test): it would start those agents again, or write into their folders.',
+      examples: [false],
+    }),
     serviceDir: Type.Optional(
       Type.String({
         minLength: 1,
@@ -653,9 +659,12 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       })
     return tending
   }
-  const tendTimer = setInterval(() => void tend(), 60_000)
-  tendTimer.unref()
-  void tend()
+  let tendTimer: NodeJS.Timeout | undefined
+  if (config.tend) {
+    tendTimer = setInterval(() => void tend(), 60_000)
+    tendTimer.unref()
+    void tend()
+  }
 
   app.addHook('onClose', async () => {
     sweeping = false
@@ -1030,7 +1039,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       })
       // The role's own folder carries its instructions (AGENTS.md): what its next agent, or its kept one when it
       // is next started, reads.
-      await folderOf(saved)
+      if (config.tend) await folderOf(saved)
       return saved
     },
   )

@@ -305,6 +305,8 @@ Not applicable: the module publishes no events. Read the audit with `audit()` or
 }
 ```
 
+- `tend`: `false` on a server that shares its database with the one that keeps the agents (a second server for a
+  try): it then starts no kept agent and writes into no role's folder.
 - `mcpPort`: the loopback port of the tools over HTTP (7701). Change it when another program has that port; an
   agent whose session is open keeps the address it was given, so change it while none of those agents runs.
 - `maxResponseBytes`: the most of a route's answer `argus_call` gives (an agent's context is not free).

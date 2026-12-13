@@ -76,7 +76,7 @@ async function start() {
       postgres: withStores.postgres,
       modules: onlyModules(path.join(import.meta.dirname, '..', '..'), {
         terminals: { socket: fake.socket, reconnectMs: 100 },
-        agents: { mcpPort: 0 },
+        agents: { mcpPort: 0, tend: false },
       }),
     }),
     token: TOKEN,
