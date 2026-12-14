@@ -27,6 +27,7 @@ function setup() {
     images: false,
     files: false,
     steering: true,
+    held: [],
     mcp: true,
     modes: [],
     options: [],

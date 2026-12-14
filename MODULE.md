@@ -77,13 +77,17 @@ would either get that token or nothing, and nobody would know afterwards what an
   conversation when its program has ended (looked at once a minute and at the start). It is an agent like any
   other, with the role's profile: its conversation is kept in the journal, and its permissions are the operator's
   to answer. Taking `keep` off the role, or deleting the role, stops the keeping; the agent stays until it is
-  removed.
+  removed. A role given another folder (`cwd`) has its kept agent ended and a new one started there (0.3.8), at the
+  next look: an agent stays in the folder it started in, and the new one begins a new conversation.
 - **Tools over HTTP** (0.3.4): an agent whose adapter takes MCP servers over HTTP and not over its ACP connection
   (pi through `pi-acp`, Grok Build) is given the same server `argus` at `http://127.0.0.1:<mcpPort>/mcp`, with a
   key of its own in the `Authorization` header (made when its session first opens, kept in `agents.keys`). Only an
   agent on the server's own machine: one elsewhere, or in a VM, cannot reach the loopback address and has no tools.
-  A role's folder (when the role names none) gets an `AGENTS.md` with the role's instructions and the modules its
-  profile reaches: such an adapter takes no system prompt from its client and reads its instructions there.
+  A role's own folder (its name under `serviceDir`) gets an `AGENTS.md` with the role's instructions and the
+  modules its profile reaches: such an adapter takes no system prompt from its client and reads its instructions
+  there. A role that names a folder (`cwd`) has the file in its own folder all the same (0.3.8), and never in the
+  named one, whose `AGENTS.md` is the project's: link it to where the adapter looks (pi reads the `AGENTS.md` of
+  every folder above the one it runs in, so `ln -s <serviceDir>/<role>/AGENTS.md <the folder above cwd>/AGENTS.md`).
 - **Service agent**: an agent started in a role (`start`). It is named `<role>-<six hex digits>` unless the module
   that starts it names it, given the role's
   profile at first sight (before its instructions are read), prompted by the module that started it, and ended

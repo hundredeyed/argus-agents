@@ -1,6 +1,6 @@
 {
   "name": "argus-agents",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "private": true,
   "description": "AI agents' access to Argus: profiles of rights on modules and on other agents, an audit, and the tools that give agents that access over MCP-over-ACP.",
   "repository": {
@@ -23,7 +23,7 @@
   "argus": {
     "name": "agents",
     "core": "^0.2.2",
-    "updated": "2026-12-13",
+    "updated": "2026-12-14",
     "needs": {
       "modules": {
         "terminals": "^0.2.21"

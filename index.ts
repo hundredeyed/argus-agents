@@ -601,19 +601,34 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     return { status: answer.statusCode, body: parsed }
   }
 
-  // The folder a role's agent runs in. In a workspace it is the workspace's: /tmp is there in any. Here it is the
-  // role's own, made if need be, with the role's instructions in AGENTS.md: an adapter that takes no system prompt
-  // from its client (pi) reads its instructions there, as it would a project's.
+  // The folder a role's agent runs in. In a workspace it is the workspace's: /tmp is there in any. Here it is the one
+  // the role names, else the role's own. The role's own is made in either case, with the role's instructions in
+  // AGENTS.md: an adapter that takes no system prompt from its client (pi) reads its instructions there, as it would
+  // a project's. For a role that names a folder, the operator links that file to where the adapter looks (pi reads
+  // the AGENTS.md of every folder above the one it runs in): the named folder's own AGENTS.md is never written.
+  const placeOf = (as: Role): string => {
+    if (as.workspace !== null) return as.cwd ?? '/tmp'
+    return as.cwd === null ? path.join(serviceDir, as.name) : path.resolve(as.cwd)
+  }
   const folderOf = async (as: Role): Promise<string> => {
-    if (as.cwd !== null) return as.cwd
-    if (as.workspace !== null) return '/tmp'
-    const cwd = path.join(serviceDir, as.name)
-    fs.mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    if (as.workspace !== null) return placeOf(as)
+    const own = path.join(serviceDir, as.name)
+    fs.mkdirSync(own, { recursive: true, mode: 0o700 })
     const given = await profile(app.pg, as.profile)
     const reach = await tools.instructionsFor(merge(given, {})).catch(() => undefined)
     const words = [as.instructions, reach ?? ''].filter((part) => part !== '').join('\n\n')
-    if (words !== '') fs.writeFileSync(path.join(cwd, 'AGENTS.md'), `${words}\n`, { mode: 0o600 })
-    return cwd
+    if (words !== '') fs.writeFileSync(path.join(own, 'AGENTS.md'), `${words}\n`, { mode: 0o600 })
+    return placeOf(as)
+  }
+
+  // Ends an agent and has terminals forget it, which it does only once the agent has finished.
+  const endAgent = async (view: { id: string; state: string }): Promise<void> => {
+    if (view.state !== 'finished') await agentCall('kill', { agent: view.id })
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const removed = await agentCall('rm', { agent: view.id })
+      if (removed.status !== 409) break
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
   }
 
   const startIn = async (name: string, options: { name?: string } = {}): Promise<Worker> => {
@@ -681,12 +696,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     for (const view of terminals.agents.list()) {
       if (!sweeping) return
       if (!service.has(view.id) || [...workers].some((w) => w.id === view.id)) continue
-      if (view.state !== 'finished') await agentCall('kill', { agent: view.id })
-      for (let attempt = 0; attempt < 20; attempt++) {
-        const removed = await agentCall('rm', { agent: view.id })
-        if (removed.status !== 409) break
-        await new Promise((resolve) => setTimeout(resolve, 250))
-      }
+      await endAgent(view)
       await gone(view.id)
       app.log.info({ agent: view.id, role: service.get(view.id) }, 'a service agent left behind was ended')
     }
@@ -700,11 +710,22 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
   // any other: its conversation is kept, its permissions are the operator's to answer.
   const tendOne = async (as: Role, name: string): Promise<void> => {
     const known = await keptFor(app.pg, as.name)
-    const kept = known === null ? undefined : terminals.agents.list().find((a) => a.id === known)
+    let kept = known === null ? undefined : terminals.agents.list().find((a) => a.id === known)
+    if (kept !== undefined && kept.cwd !== placeOf(as)) {
+      // The role was given another folder: an agent stays in the one it started in, so a new one takes its place.
+      // Its conversation stays in the journal.
+      await endAgent(kept)
+      app.log.info(
+        { agent: kept.id, role: as.name },
+        'the agent kept for a role was ended: the role has another folder',
+      )
+      kept = undefined
+    }
     if (kept !== undefined && kept.state !== 'finished') return
+    // The role's folder, and its instructions as the role has them now: what the agent reads when its session is
+    // opened or loaded.
+    const cwd = await folderOf(as)
     if (kept !== undefined) {
-      // Its instructions as the role has them now: what it reads when its session is loaded.
-      await folderOf(as)
       const resumed = await agentCall('resume', { agent: kept.id })
       if (resumed.status === 200) {
         app.log.info({ agent: kept.id, role: as.name }, 'the agent kept for a role was started again')
@@ -719,7 +740,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
     try {
       const started = await agentCall('start', {
         kind: as.kind,
-        cwd: await folderOf(as),
+        cwd,
         name,
         ...(as.mode !== null && { mode: as.mode }),
         ...(as.workspace !== null && { workspace: as.workspace }),
