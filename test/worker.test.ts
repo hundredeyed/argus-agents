@@ -28,6 +28,8 @@ function setup() {
     files: false,
     steering: true,
     held: [],
+    topic: null,
+    doing: null,
     mcp: true,
     modes: [],
     options: [],
@@ -97,7 +99,8 @@ test('a worker starts the agent as its role says, and a refused start rejects wi
   const worker = await startWorker(s.deps, START)
   assert.equal(worker.id, 'w1')
   assert.equal(worker.terminal, 't1')
-  assert.deepEqual(s.calls[0], { verb: 'start', body: START })
+  // And without a topic: nothing of a service agent's conversation is sent to the topics' model.
+  assert.deepEqual(s.calls[0], { verb: 'start', body: { ...START, topic: false } })
   const refused = setup()
   refused.refuseStart()
   await assert.rejects(startWorker(refused.deps, START), /could not be started: no such kind/)

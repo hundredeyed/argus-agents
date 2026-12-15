@@ -88,7 +88,8 @@ would either get that token or nothing, and nobody would know afterwards what an
   there. A role that names a folder (`cwd`) has the file in its own folder all the same (0.3.8), and never in the
   named one, whose `AGENTS.md` is the project's: link it to where the adapter looks (pi reads the `AGENTS.md` of
   every folder above the one it runs in, so `ln -s <serviceDir>/<role>/AGENTS.md <the folder above cwd>/AGENTS.md`).
-- **Service agent**: an agent started in a role (`start`). It is named `<role>-<six hex digits>` unless the module
+- **Service agent**: an agent started in a role (`start`), without a topic of its conversation (`topic: false` of
+  terminals' `agent.start`, 0.3.9: nothing of it is sent to a model that names conversations). It is named `<role>-<six hex digits>` unless the module
   that starts it names it, given the role's
   profile at first sight (before its instructions are read), prompted by the module that started it, and ended
   (killed and forgotten by `terminals`, its profile taken away) when the task is over. Nobody watches it, so its
