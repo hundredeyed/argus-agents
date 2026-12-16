@@ -72,6 +72,8 @@ export async function startWorker(deps: WorkerDeps, start: WorkerStart): Promise
     ...(start.instructions !== undefined && start.instructions !== '' && { instructions: start.instructions }),
     // Nobody reads a service agent's conversation: terminals makes no topic for it and sends nothing of it out.
     topic: false,
+    // One that does not start (no network, no login) is not left in the operator's list: the error says it all.
+    discardFailed: true,
   })
   const view = isRecord(started.body) && isRecord(started.body.agent) ? started.body.agent : undefined
   if (started.status !== 200 || view === undefined || typeof view.id !== 'string')
