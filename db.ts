@@ -55,7 +55,7 @@ export async function prepare(pg: Pg): Promise<void> {
       created_at timestamptz not null default now(),
       updated_at timestamptz not null default now()
     )`)
-    // The agents an agent started (peer_start, 0.4.0): on which server (empty: this one), and who started it, so that
+    // The agents an agent started (peer_start, 0.3.11): on which server (empty: this one), and who started it, so that
     // it may stop only its own. A server of before ignores the table.
     await client.query(`create table if not exists agents.spawned (
       server text not null,
@@ -120,7 +120,7 @@ export interface Assignment {
 interface ProfileRow {
   name: string
   description: string
-  // Kept before 0.4.0 without actions.
+  // Kept before 0.3.11 without actions.
   rights: Omit<Rights, 'actions'> & { actions?: Rights['actions'] }
   is_default: boolean
   created_at: Date
@@ -133,7 +133,7 @@ const toProfile = (row: ProfileRow): Profile => ({
   default: row.is_default,
   modules: row.rights.modules,
   peers: row.rights.peers,
-  // A profile kept before 0.4.0 has no actions: each then has its default.
+  // A profile kept before 0.3.11 has no actions: each then has its default.
   actions: row.rights.actions ?? {},
   createdAt: row.created_at.toISOString(),
   updatedAt: row.updated_at.toISOString(),

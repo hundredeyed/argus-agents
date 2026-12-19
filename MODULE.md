@@ -23,7 +23,7 @@ would either get that token or nothing, and nobody would know afterwards what an
   may send prompts), `readableBy` (who may read it) and `promptableBy` (who may prompt it). A selector is `*` (any
   agent), `agent:<name>`, `id:<id>` or `profile:<name>`. Agent A reads B only when A's `read` names B **and** B's
   `readableBy` names A; prompts the same. An agent never reads or prompts itself.
-- **Actions** (0.4.0): a decision on each action an agent may take, `deny`, `ask` or `allow`. `ask` asks the
+- **Actions** (0.3.11): a decision on each action an agent may take, `deny`, `ask` or `allow`. `ask` asks the
   operator each time: the call waits while a permission stands in the calling agent's own pending list in
   `terminals` (Nuit shows it as any permission, with Allow and Deny), and goes on, or is refused, by the answer; no
   answer within 270 s is a refusal. The actions and what each is when the profile says nothing: `argus_call`,
@@ -53,12 +53,12 @@ would either get that token or nothing, and nobody would know afterwards what an
   - `peer_prompt { agent, text }`: sends another agent a prompt, prefixed `[from agent "<name>" (<id>)]`, at most
     `promptsPerMinute` a minute per sender. A busy agent takes it into its turn when its adapter steers, else
     `terminals` refuses it (409), which the tool says.
-  - `peer_start { name, kind, cwd, server?, model?, mode?, workspace?, fresh?, prompt? }` (0.4.0): starts a new agent
+  - `peer_start { name, kind, cwd, server?, model?, mode?, workspace?, fresh?, prompt? }` (0.3.11): starts a new agent
     through `terminals`' `agent.start`, here or on a server of `remotes`; `prompt` is its first message, marked as
     the caller's. The agent is kept in `agents.spawned` as started by the caller. Off unless the profile's
     `peer_start` says `ask` or `allow`. While it waits for the operator or for a start that makes a workspace, the
     client is sent MCP progress every 15 s, so that its own time limit does not end the call.
-  - `peer_stop { agent, remove? }` (0.4.0): stops (`agent.kill`) an agent the caller started, and with `remove`
+  - `peer_stop { agent, remove? }` (0.3.11): stops (`agent.kill`) an agent the caller started, and with `remove`
     forgets it (`agent.rm`). Any other agent is refused, whatever the profile says. Off unless `peer_stop` says `ask`
     or `allow`. An agent counts as the caller's when the caller's id started it, or an agent of the same name and
     profile did (a kept agent is started anew with a new id).
@@ -366,7 +366,7 @@ Postgres, schema `agents`, created at the module's start if missing (under an ad
   `created_at`, `updated_at`.
 - `agents.service`: `agent` (its id), `role`, `started_at`, `ended_at`: the agents started in roles. Nothing deletes
   these rows.
-- `agents.spawned` (0.4.0): `server` (empty: this one), `agent`, `by_id`, `by_name`, `by_profile`, `name`, `at`: the
+- `agents.spawned` (0.3.11): `server` (empty: this one), `agent`, `by_id`, `by_name`, `by_profile`, `name`, `at`: the
   agents agents started with `peer_start`; a row goes when `peer_stop` removes its agent.
 - `agents.audit`: `id`, `at`, `agent`, `agent_name`, `profile`, `tool`, `target`, `allowed`, `status`, `detail`,
   `ms`; indexes on `(agent, at desc)` and `(at)`. Nothing deletes audit rows.
