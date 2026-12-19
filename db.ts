@@ -2,7 +2,7 @@
 // every tool call an agent made.
 import type { ArgusApp } from 'argus'
 
-import type { Level, Peers, Rights } from './rights.ts'
+import type { Decision, Level, Peers, Rights } from './rights.ts'
 
 type Pg = ArgusApp['pg']
 
@@ -55,6 +55,18 @@ export async function prepare(pg: Pg): Promise<void> {
       created_at timestamptz not null default now(),
       updated_at timestamptz not null default now()
     )`)
+    // The agents an agent started (peer_start, 0.4.0): on which server (empty: this one), and who started it, so that
+    // it may stop only its own. A server of before ignores the table.
+    await client.query(`create table if not exists agents.spawned (
+      server text not null,
+      agent text not null,
+      by_id text not null,
+      by_name text not null,
+      by_profile text,
+      name text not null,
+      at timestamptz not null default now(),
+      primary key (server, agent)
+    )`)
     // The hvm workspace a role's agents run in (0.3.3); null: where the kind's agents run by themselves.
     await client.query('alter table agents.roles add column if not exists workspace text')
     // A role whose agent is kept running (0.4.0): the name that agent has; null: its agents are started for a task.
@@ -92,7 +104,11 @@ export interface Profile extends Rights {
   updatedAt: string
 }
 
-export type Overrides = Partial<{ modules: Record<string, Level>; peers: Partial<Peers> }>
+export type Overrides = Partial<{
+  modules: Record<string, Level>
+  peers: Partial<Peers>
+  actions: Record<string, Decision>
+}>
 
 export interface Assignment {
   agent: string
@@ -104,7 +120,8 @@ export interface Assignment {
 interface ProfileRow {
   name: string
   description: string
-  rights: Rights
+  // Kept before 0.4.0 without actions.
+  rights: Omit<Rights, 'actions'> & { actions?: Rights['actions'] }
   is_default: boolean
   created_at: Date
   updated_at: Date
@@ -116,6 +133,8 @@ const toProfile = (row: ProfileRow): Profile => ({
   default: row.is_default,
   modules: row.rights.modules,
   peers: row.rights.peers,
+  // A profile kept before 0.4.0 has no actions: each then has its default.
+  actions: row.rights.actions ?? {},
   createdAt: row.created_at.toISOString(),
   updatedAt: row.updated_at.toISOString(),
 })
@@ -396,6 +415,50 @@ export async function putRole(pg: Pg, name: string, spec: RoleSpec, keep = false
 export async function deleteRole(pg: Pg, name: string): Promise<boolean> {
   const { rowCount } = await pg.query('delete from agents.roles where name = $1', [name])
   return (rowCount ?? 0) > 0
+}
+
+/** An agent another agent started: where, who started it, and the name it was given. */
+export interface Spawned {
+  server: string
+  agent: string
+  byId: string
+  byName: string
+  byProfile: string | null
+  name: string
+  at: string
+}
+
+export async function spawnedAdd(pg: Pg, row: Omit<Spawned, 'at'>): Promise<void> {
+  await pg.query(
+    `insert into agents.spawned (server, agent, by_id, by_name, by_profile, name) values ($1, $2, $3, $4, $5, $6)
+     on conflict (server, agent) do nothing`,
+    [row.server, row.agent, row.byId, row.byName, row.byProfile, row.name],
+  )
+}
+
+export async function spawnedList(pg: Pg): Promise<Spawned[]> {
+  const { rows } = await pg.query<{
+    server: string
+    agent: string
+    by_id: string
+    by_name: string
+    by_profile: string | null
+    name: string
+    at: Date
+  }>('select * from agents.spawned order by at')
+  return rows.map((row) => ({
+    server: row.server,
+    agent: row.agent,
+    byId: row.by_id,
+    byName: row.by_name,
+    byProfile: row.by_profile,
+    name: row.name,
+    at: row.at.toISOString(),
+  }))
+}
+
+export async function spawnedForget(pg: Pg, server: string, agent: string): Promise<void> {
+  await pg.query('delete from agents.spawned where server = $1 and agent = $2', [server, agent])
 }
 
 /** Makes a profile when there is none of that name; one that is there stays as it is. */

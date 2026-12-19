@@ -37,6 +37,9 @@ import {
   serviceStarted,
   setDefault,
   setKept,
+  spawnedAdd,
+  spawnedForget,
+  spawnedList,
 } from './db.ts'
 import type { AuditEntry, Profile, Role, RoleSpec } from './db.ts'
 import { onNewAgents } from './fresh.ts'
@@ -45,7 +48,7 @@ import type { RemotePeer, RemotePeers } from './gateway.ts'
 import { serveMcpHttp } from './http.ts'
 import type { McpHttp } from './http.ts'
 import { sshAgents } from './remote.ts'
-import { mayPrompt, mayRead, merge } from './rights.ts'
+import { ACTIONS, mayPrompt, mayRead, merge } from './rights.ts'
 import type { Level, Party, Rights } from './rights.ts'
 import { startWorker } from './worker.ts'
 import type { Worker } from './worker.ts'
@@ -172,6 +175,18 @@ const PeersSchema = Type.Object(
   },
 )
 
+const Decision = Type.Union([Type.Literal('deny'), Type.Literal('ask'), Type.Literal('allow')])
+const ActionsSchema = Type.Record(Type.String({ pattern: '^[a-z_]+(:.{1,300})?$' }), Decision, {
+  description: `A decision on each action an agent may take: deny, ask (the operator is asked each time, as a permission in the agent's own pending list) or allow. The actions and their defaults: ${Object.entries(
+    ACTIONS,
+  )
+    .map(([key, action]) => `${key} (${action.does}; ${action.default})`)
+    .join(
+      ', ',
+    )}. A key may be narrowed: peer_start:work (on the server work; local is this one), argus_call:todoist, argus_call:todoist:write, argus_call:POST /api/todoist/tasks; the narrowest key named decides. A decision never gives more than the levels and the peers lists.`,
+  examples: [{ peer_start: 'ask', peer_stop: 'allow' }],
+})
+
 const ModulesSchema = Type.Record(Type.String({ pattern: '^(\\*|[a-z][a-z0-9-]*)$' }), Level, {
   description:
     "A level on each module by its name; * for every module not named; absent: none. read reaches the module's routes marked schema.agent read; write reaches those marked read or write.",
@@ -183,6 +198,7 @@ const profileExample = {
   default: false,
   modules: { gitlab: 'read', usage: 'read' },
   peers: { read: ['profile:builder'], prompt: [], readableBy: [], promptableBy: ['profile:lead'] },
+  actions: {},
   createdAt: '2026-11-28T10:00:00.000Z',
   updatedAt: '2026-11-28T10:00:00.000Z',
 }
@@ -194,6 +210,7 @@ const ProfileSchema = Type.Object(
     default: Type.Boolean({ description: 'Every agent created while it is so is given this profile.' }),
     modules: ModulesSchema,
     peers: PeersSchema,
+    actions: ActionsSchema,
     createdAt: Type.String(),
     updatedAt: Type.String(),
   },
@@ -205,6 +222,7 @@ const ProfileBody = Type.Object(
     description: Type.String({ maxLength: 500, default: '' }),
     modules: ModulesSchema,
     peers: Type.Optional(PeersSchema),
+    actions: Type.Optional(ActionsSchema),
   },
   {
     additionalProperties: false,
@@ -219,10 +237,14 @@ const ProfileBody = Type.Object(
 )
 
 const OverridesSchema = Type.Object(
-  { modules: Type.Optional(ModulesSchema), peers: Type.Optional(Type.Partial(PeersSchema)) },
+  {
+    modules: Type.Optional(ModulesSchema),
+    peers: Type.Optional(Type.Partial(PeersSchema)),
+    actions: Type.Optional(ActionsSchema),
+  },
   {
     additionalProperties: false,
-    description: "This agent's own changes to its profile: a module's level, a peers list.",
+    description: "This agent's own changes to its profile: a module's level, a peers list, an action's decision.",
   },
 )
 
@@ -465,6 +487,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
                     rights: {
                       modules: {},
                       peers: { read: [], prompt: [], readableBy: there.readableBy, promptableBy: there.promptableBy },
+                      actions: {},
                     },
                   },
                 }))
@@ -487,6 +510,25 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
             const its = far.find((f) => f.remote.name === server)
             if (its === undefined) throw new Error(`no server "${server}"`)
             return its.agents.prompt(id, words)
+          },
+          servers: () => far.map((f) => f.remote.name),
+          start: async (server, body) => {
+            const its = far.find((f) => f.remote.name === server)
+            if (its === undefined) throw new Error(`no server "${server}"`)
+            listed.delete(server)
+            return its.agents.start(body)
+          },
+          kill: async (server, id) => {
+            const its = far.find((f) => f.remote.name === server)
+            if (its === undefined) throw new Error(`no server "${server}"`)
+            listed.delete(server)
+            return its.agents.kill(id)
+          },
+          remove: async (server, id) => {
+            const its = far.find((f) => f.remote.name === server)
+            if (its === undefined) throw new Error(`no server "${server}"`)
+            listed.delete(server)
+            return its.agents.remove(id)
           },
         }
 
@@ -523,6 +565,21 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       } catch (err) {
         app.log.warn({ err, agent: party.who.id, tool }, 'an agent tool call could not be audited')
       }
+    },
+    ask: async (agent, title, signal) =>
+      terminals.agents.ask(
+        agent,
+        title,
+        [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+        signal,
+      ),
+    spawned: {
+      add: (row) => spawnedAdd(app.pg, row),
+      list: () => spawnedList(app.pg),
+      forget: (server, agent) => spawnedForget(app.pg, server, agent),
     },
     maxResponseBytes: config.maxResponseBytes,
     historyLimit: config.historyLimit,
@@ -837,6 +894,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       putProfile(app.pg, request.params.name, request.body.description, {
         modules: request.body.modules,
         peers: request.body.peers ?? { read: [], prompt: [], readableBy: [], promptableBy: [] },
+        actions: request.body.actions ?? {},
       }),
   )
 
@@ -1035,6 +1093,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
               profile: Nullable(Type.String()),
               modules: ModulesSchema,
               peers: PeersSchema,
+              actions: ActionsSchema,
               routes: Type.Array(
                 Type.Object({
                   method: Type.String(),
@@ -1053,6 +1112,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
                   profile: 'reviewer',
                   modules: { gitlab: 'read' },
                   peers: { read: ['profile:builder'], prompt: [], readableBy: [], promptableBy: [] },
+                  actions: {},
                   routes: [
                     { method: 'GET', path: '/api/gitlab/mrs', agent: 'read', description: 'The merge requests...' },
                   ],
@@ -1192,6 +1252,7 @@ const agentsModule: ArgusModule<AgentsApi, Settings> = async (app, config) => {
       await keepProfile(app.pg, spec.profile, spec.description, {
         modules,
         peers: { read: [], prompt: [], readableBy: [], promptableBy: [] },
+        actions: {},
       })
       return putRole(
         app.pg,

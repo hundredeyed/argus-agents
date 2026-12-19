@@ -5,10 +5,11 @@
 import { fromMcpServer } from '@agentclientprotocol/sdk/experimental/mcp-server'
 import type { McpServerAdapter } from '@agentclientprotocol/sdk/experimental/mcp-server'
 import { McpServer } from '@modelcontextprotocol/server'
+import type { ServerContext } from '@modelcontextprotocol/server'
 import * as z from 'zod/v4'
 
 import type { AgentView, Entry, McpCall } from '../terminals/index.ts'
-import { levelOf, matchPath, mayPrompt, mayRead, reaches } from './rights.ts'
+import { decide, levelOf, matchPath, mayPrompt, mayRead, reaches } from './rights.ts'
 import type { Mark, Party, Rights } from './rights.ts'
 
 const PROTOCOL = '2026-07-28'
@@ -21,6 +22,9 @@ const META = '_meta'
 type Json = Record<string, unknown>
 const isJson = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value)
 const str = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+// As much of an agent as terminals answers a start with that is checked.
+const isAgentView = (value: unknown): value is AgentView =>
+  isJson(value) && typeof value.id === 'string' && typeof value.name === 'string' && typeof value.kind === 'string'
 
 /** A route an agent may be given: one marked schema.agent, as /core/skill lists it. */
 export interface Marked {
@@ -54,6 +58,24 @@ export interface RemotePeers {
   list(): Promise<{ peers: RemotePeer[]; unreachable: { server: string; reason: string }[] }>
   conversation(server: string, id: string, from: number): Promise<Entry[]>
   prompt(server: string, id: string, text: string): Promise<{ status: number; message: string | null }>
+  // The names of the servers the settings name.
+  servers(): string[]
+  start(
+    server: string,
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; agent: AgentView | null; message: string | null }>
+  kill(server: string, id: string): Promise<{ status: number; message: string | null }>
+  remove(server: string, id: string): Promise<{ status: number; message: string | null }>
+}
+
+/** An agent an agent started (peer_start): on which server ('' is this one), by whom, under which name. */
+export interface SpawnedAgent {
+  server: string
+  agent: string
+  byId: string
+  byName: string
+  byProfile: string | null
+  name: string
 }
 
 export interface GatewayDeps {
@@ -68,6 +90,17 @@ export interface GatewayDeps {
   conversation(id: string, from: number): Promise<Entry[]>
   // An agent with its profile and its rights (its profile's, with its overrides).
   party(agent: AgentView): Promise<Party>
+  // Asks the operator, on the calling agent's behalf, whether it may do what `title` says (a permission in the
+  // agent's pending list, which Nuit shows): resolves with the chosen option, undefined when none was chosen.
+  ask(agent: string, title: string, signal: AbortSignal): Promise<string | undefined>
+  // The agents agents started, so that each may stop only its own.
+  spawned: {
+    add(row: SpawnedAgent): Promise<void>
+    list(): Promise<SpawnedAgent[]>
+    forget(server: string, agent: string): Promise<void>
+  }
+  // How long the operator is waited for when an action asks (default 270 s: an ACP request is given 300 s).
+  approvalMs?: number
   // Keeps one tool call in the audit; its failure is the caller's to log.
   audit(entry: {
     party: Party
@@ -123,6 +156,34 @@ function summary(entry: Entry, index: number): Json | null {
       return null
   }
 }
+
+// Runs `work` while telling the client, every 15 s, that the call goes on (MCP progress, when the client asked for
+// it by a progressToken): a client's own time limit (pi's is 60 s) is then counted from the last word.
+async function beating<T>(ctx: ServerContext, message: string, work: () => Promise<T>): Promise<T> {
+  // oxlint-disable-next-line no-underscore-dangle -- MCP's own name for a request's metadata
+  const token = ctx.mcpReq._meta?.progressToken
+  let beat = 0
+  const timer =
+    token === undefined
+      ? undefined
+      : setInterval(() => {
+          beat += 1
+          ctx.mcpReq
+            .notify({ method: 'notifications/progress', params: { progressToken: token, progress: beat, message } })
+            .catch(() => undefined)
+        }, 15_000)
+  try {
+    return await work()
+  } finally {
+    clearInterval(timer)
+  }
+}
+
+// Whether an agent was started by the caller (peer_start): by its id, or by its name and profile (a kept agent,
+// such as the operator's assistant, is started anew under the same name and profile, with a new id).
+const ownedBy = (row: SpawnedAgent, party: Party): boolean =>
+  row.byId === party.who.id ||
+  (party.who.profile !== null && row.byName === party.who.name && row.byProfile === party.who.profile)
 
 export interface Gateway {
   // Serves one MCP request of an agent (the handler terminals calls).
@@ -260,6 +321,31 @@ export function gateway(deps: GatewayDeps): Gateway {
       return result
     }
 
+    // Whether the caller's rights let it do an action (keys narrowest first, see ACTIONS in rights.ts): allowed,
+    // refused, or asked of the operator first, as a permission in the caller's own pending list, which Nuit shows.
+    const permit = async (
+      party: Party,
+      keys: string[],
+      title: string,
+      ctx: ServerContext,
+    ): Promise<{ ok: true; detail: string | null } | { ok: false; why: string }> => {
+      const decision = decide(party.rights, keys)
+      if (decision === 'allow') return { ok: true, detail: null }
+      if (decision === 'deny') return { ok: false, why: `your profile does not allow ${keys.at(-1) ?? 'it'}` }
+      const limit = deps.approvalMs ?? 270_000
+      const waited = AbortSignal.timeout(limit)
+      const chosen = await beating(ctx, 'waiting for the operator', () =>
+        deps.ask(callerId, title, AbortSignal.any([ctx.mcpReq.signal, waited])),
+      )
+      if (chosen === 'allow') return { ok: true, detail: 'the operator allowed it' }
+      if (waited.aborted)
+        return {
+          ok: false,
+          why: `the operator did not answer within ${String(Math.round(limit / 1000))} s; ask again when they are there`,
+        }
+      return { ok: false, why: 'the operator declined' }
+    }
+
     const server = new McpServer({ name: 'argus', version: '0.1.0' })
 
     server.registerTool(
@@ -303,7 +389,7 @@ export function gateway(deps: GatewayDeps): Gateway {
           body: z.unknown().optional(),
         }),
       },
-      async ({ method, path, query, body }) =>
+      async ({ method, path, query, body }, ctx) =>
         audited('argus_call', `${method} ${path}`, async (party) => {
           const [plain = path] = path.split('?')
           const module = plain.split('/')[2] ?? ''
@@ -320,6 +406,18 @@ export function gateway(deps: GatewayDeps): Gateway {
               result: refused(`it needs ${route.agent} on ${module}, and your profile gives ${level}`),
               allowed: false,
             }
+          const gate = await permit(
+            party,
+            [
+              `argus_call:${method} ${route.url}`,
+              `argus_call:${module}:${route.agent}`,
+              `argus_call:${module}`,
+              'argus_call',
+            ],
+            `${party.who.name} asks to call ${method} ${plain}`,
+            ctx,
+          )
+          if (!gate.ok) return { result: refused(gate.why), allowed: false, detail: gate.why }
           const search = query === undefined ? '' : new URLSearchParams(query).toString()
           const url = search === '' ? path : `${path}${path.includes('?') ? '&' : '?'}${search}`
           const answer = await deps.inject({
@@ -369,6 +467,7 @@ export function gateway(deps: GatewayDeps): Gateway {
             result: { ...text(out), ...(answer.statusCode >= 400 && { isError: true }) },
             allowed: true,
             status: answer.statusCode,
+            detail: gate.detail,
           }
         }),
     )
@@ -382,13 +481,17 @@ export function gateway(deps: GatewayDeps): Gateway {
       },
       async () =>
         audited('peers_list', null, async (party) => {
+          const mine = new Set(
+            (await deps.spawned.list()).filter((row) => ownedBy(row, party)).map((r) => `${r.server}/${r.agent}`),
+          )
           const visible: Json[] = []
           for (const view of deps.agents()) {
             if (view.id === callerId) continue
             const other = await deps.party(view)
             const canRead = mayRead(party, other)
             const canPrompt = mayPrompt(party, other)
-            if (!canRead && !canPrompt) continue
+            const own = mine.has(`/${view.id}`)
+            if (!canRead && !canPrompt && !own) continue
             visible.push({
               id: view.id,
               name: view.name,
@@ -397,6 +500,7 @@ export function gateway(deps: GatewayDeps): Gateway {
               busy: view.busy,
               canRead,
               canPrompt,
+              ...(own && { startedByYou: true }),
             })
           }
           // The agents of other servers, named <server>/<id> everywhere.
@@ -405,7 +509,8 @@ export function gateway(deps: GatewayDeps): Gateway {
             for (const peer of peers) {
               const canRead = mayRead(party, peer.party)
               const canPrompt = mayPrompt(party, peer.party)
-              if (!canRead && !canPrompt) continue
+              const own = mine.has(`${peer.server}/${peer.view.id}`)
+              if (!canRead && !canPrompt && !own) continue
               visible.push({
                 id: `${peer.server}/${peer.view.id}`,
                 name: peer.view.name,
@@ -415,6 +520,7 @@ export function gateway(deps: GatewayDeps): Gateway {
                 busy: peer.view.busy,
                 canRead,
                 canPrompt,
+                ...(own && { startedByYou: true }),
               })
             }
             for (const down of unreachable) visible.push({ server: down.server, unreachable: down.reason })
@@ -438,13 +544,20 @@ export function gateway(deps: GatewayDeps): Gateway {
           limit: z.number().int().min(1).max(1000).optional(),
         }),
       },
-      async ({ agent, from = 0, limit }) =>
+      async ({ agent, from = 0, limit }, ctx) =>
         audited('peer_history', agent, async (party) => {
           const far = await findRemote(agent)
           if (typeof far === 'string') return { result: refused(far), allowed: false }
           if (far !== undefined && deps.remote !== undefined) {
             if (!mayRead(party, far.party))
               return { result: refused(`you may not read ${far.view.name} on ${far.server}`), allowed: false }
+            const gate = await permit(
+              party,
+              ['peer_history'],
+              `${party.who.name} asks to read the conversation of ${far.view.name} on ${far.server}`,
+              ctx,
+            )
+            if (!gate.ok) return { result: refused(gate.why), allowed: false, detail: gate.why }
             const entries = await deps.remote.conversation(far.server, far.view.id, from)
             const most = Math.min(limit ?? 50, deps.historyLimit)
             const shown = entries.flatMap((entry, i) => summary(entry, from + i) ?? []).slice(0, most)
@@ -459,6 +572,13 @@ export function gateway(deps: GatewayDeps): Gateway {
           if (typeof found === 'string') return { result: refused(found), allowed: false }
           if (!mayRead(party, await deps.party(found)))
             return { result: refused(`you may not read ${found.name}`), allowed: false }
+          const gate = await permit(
+            party,
+            ['peer_history'],
+            `${party.who.name} asks to read the conversation of ${found.name}`,
+            ctx,
+          )
+          if (!gate.ok) return { result: refused(gate.why), allowed: false, detail: gate.why }
           const entries = await deps.conversation(found.id, from)
           const most = Math.min(limit ?? 50, deps.historyLimit)
           const shown = entries.flatMap((entry, i) => summary(entry, from + i) ?? []).slice(0, most)
@@ -475,13 +595,20 @@ export function gateway(deps: GatewayDeps): Gateway {
           'Sends another agent a prompt, marked as from you. Only an agent peers_list says you may prompt. A busy agent takes it into its turn when it can, else it is refused: try again later.',
         inputSchema: z.object({ agent: z.string().min(1).max(200), text: z.string().min(1).max(100_000) }),
       },
-      async ({ agent, text: words }) =>
+      async ({ agent, text: words }, ctx) =>
         audited('peer_prompt', agent, async (party) => {
           const far = await findRemote(agent)
           if (typeof far === 'string') return { result: refused(far), allowed: false }
           if (far !== undefined && deps.remote !== undefined) {
             if (!mayPrompt(party, far.party))
               return { result: refused(`you may not prompt ${far.view.name} on ${far.server}`), allowed: false }
+            const gate = await permit(
+              party,
+              ['peer_prompt'],
+              `${party.who.name} asks to send a prompt to ${far.view.name} on ${far.server}`,
+              ctx,
+            )
+            if (!gate.ok) return { result: refused(gate.why), allowed: false, detail: gate.why }
             if (!allowPrompt(callerId))
               return {
                 result: refused(`at most ${String(deps.promptsPerMinute)} prompts a minute`),
@@ -504,6 +631,13 @@ export function gateway(deps: GatewayDeps): Gateway {
           if (typeof found === 'string') return { result: refused(found), allowed: false }
           if (!mayPrompt(party, await deps.party(found)))
             return { result: refused(`you may not prompt ${found.name}`), allowed: false }
+          const gate = await permit(
+            party,
+            ['peer_prompt'],
+            `${party.who.name} asks to send a prompt to ${found.name}`,
+            ctx,
+          )
+          if (!gate.ok) return { result: refused(gate.why), allowed: false, detail: gate.why }
           if (!allowPrompt(callerId))
             return {
               result: refused(`at most ${String(deps.promptsPerMinute)} prompts a minute`),
@@ -522,6 +656,175 @@ export function gateway(deps: GatewayDeps): Gateway {
             return { result: refused(why), allowed: true, status: answer.statusCode, detail: why }
           }
           return { result: text(`sent to ${found.name}`), allowed: true, status: answer.statusCode }
+        }),
+    )
+
+    server.registerTool(
+      'peer_start',
+      {
+        description:
+          "Starts a new agent session, on this server or on another one Argus reaches (server: a name peers_list shows). kind is the agent's harness (claude, codex, ...), cwd its folder (in the workspace, when it runs in one). The new agent is marked as started by you: you may send it prompts (peer_prompt) and stop or remove it (peer_stop), and prompt sends it a first message. Your profile decides whether you may do it at once, only once the operator allows it (the call then waits for their answer, a few minutes at most), or not at all.",
+        inputSchema: z.object({
+          name: z.string().min(1).max(200),
+          kind: z.string().min(1).max(100),
+          cwd: z.string().min(1).max(4096),
+          server: z.string().min(1).max(100).optional(),
+          model: z.string().min(1).max(200).optional(),
+          mode: z.string().min(1).max(100).optional(),
+          workspace: z.string().min(1).max(100).optional(),
+          fresh: z.boolean().optional(),
+          prompt: z.string().min(1).max(100_000).optional(),
+        }),
+      },
+      async (args, ctx) =>
+        audited('peer_start', `${args.server ?? 'local'}:${args.name}`, async (party) => {
+          const far = args.server
+          const remote = deps.remote
+          if (far !== undefined && (remote === undefined || !remote.servers().includes(far)))
+            return {
+              result: refused(`no server "${far}"; the servers: ${remote?.servers().join(', ') ?? ''}`),
+              allowed: false,
+            }
+          const place =
+            args.workspace !== undefined
+              ? ` (workspace ${args.workspace})`
+              : args.fresh === true
+                ? ' (a new workspace)'
+                : ''
+          const gate = await permit(
+            party,
+            [`peer_start:${far ?? 'local'}`, 'peer_start'],
+            `${party.who.name} asks to start an agent "${args.name}" (${args.kind}) in ${args.cwd}${place} on ${far ?? 'this server'}`,
+            ctx,
+          )
+          if (!gate.ok) return { result: refused(gate.why), allowed: false, detail: gate.why }
+          const body = {
+            kind: args.kind,
+            cwd: args.cwd,
+            name: args.name,
+            ...(args.mode !== undefined && { mode: args.mode }),
+            ...(args.workspace !== undefined && { workspace: args.workspace }),
+            ...(args.fresh !== undefined && { fresh: args.fresh }),
+            ...(args.model !== undefined && { options: { model: args.model } }),
+            ...(args.prompt !== undefined && {
+              prompt: `[from agent "${party.who.name}" (${party.who.id})]\n${args.prompt}`,
+            }),
+          }
+          let view: AgentView
+          if (far !== undefined && remote !== undefined) {
+            const started = await beating(ctx, 'starting the agent', () => remote.start(far, body))
+            if (started.agent === null) {
+              const why = started.message ?? `status ${String(started.status)}`
+              return { result: refused(why), allowed: true, status: started.status, detail: why }
+            }
+            view = started.agent
+          } else {
+            const answer = await beating(ctx, 'starting the agent', () =>
+              deps.inject({ method: 'POST', url: '/api/terminals/agent.start', payload: body }),
+            )
+            const said: unknown = JSON.parse(answer.body)
+            if (answer.statusCode >= 400 || !isJson(said) || !isAgentView(said.agent)) {
+              const why = isJson(said) ? (str(said.message) ?? answer.body) : answer.body
+              return { result: refused(why), allowed: true, status: answer.statusCode, detail: why }
+            }
+            view = said.agent
+          }
+          await deps.spawned.add({
+            server: far ?? '',
+            agent: view.id,
+            byId: party.who.id,
+            byName: party.who.name,
+            byProfile: party.who.profile,
+            name: view.name,
+          })
+          const id = far === undefined ? view.id : `${far}/${view.id}`
+          return {
+            result: text({ started: id, name: view.name, kind: view.kind, state: view.state }),
+            allowed: true,
+            status: 200,
+            detail: gate.detail,
+          }
+        }),
+    )
+
+    server.registerTool(
+      'peer_stop',
+      {
+        description:
+          'Stops an agent you started yourself (peer_start), named by its id or name as peers_list shows it (<server>/<id> for another server). remove: also forget it with its files once stopped; its conversation stays in the journal. Your profile decides whether you may do it at once, only once the operator allows it, or not at all. Agents you did not start are refused.',
+        inputSchema: z.object({ agent: z.string().min(1).max(200), remove: z.boolean().optional() }),
+      },
+      async ({ agent, remove = false }, ctx) =>
+        audited('peer_stop', agent, async (party) => {
+          const far = await findRemote(agent)
+          if (typeof far === 'string') return { result: refused(far), allowed: false }
+          let target: { server: string; id: string; name: string; finished: boolean }
+          if (far !== undefined) {
+            target = {
+              server: far.server,
+              id: far.view.id,
+              name: far.view.name,
+              finished: far.view.state === 'finished',
+            }
+          } else {
+            const found = find(agent)
+            if (typeof found === 'string') return { result: refused(found), allowed: false }
+            target = { server: '', id: found.id, name: found.name, finished: found.state === 'finished' }
+          }
+          const row = (await deps.spawned.list()).find((r) => r.server === target.server && r.agent === target.id)
+          if (row === undefined || !ownedBy(row, party))
+            return {
+              result: refused(`you may stop only the agents you started; ${target.name} is not one`),
+              allowed: false,
+            }
+          const where = target.server === '' ? 'this server' : target.server
+          const gate = await permit(
+            party,
+            [`peer_stop:${target.server === '' ? 'local' : target.server}`, 'peer_stop'],
+            `${party.who.name} asks to ${remove ? 'stop and remove' : 'stop'} the agent "${target.name}" it started, on ${where}`,
+            ctx,
+          )
+          if (!gate.ok) return { result: refused(gate.why), allowed: false, detail: gate.why }
+          // terminals forgets only a finished agent, and an agent is finished a moment after its terminal ends.
+          const kill = async (): Promise<{ status: number; message: string | null }> => {
+            if (target.server !== '' && deps.remote !== undefined) return deps.remote.kill(target.server, target.id)
+            const answer = await deps.inject({
+              method: 'POST',
+              url: '/api/terminals/agent.kill',
+              payload: { agent: target.id },
+            })
+            return { status: answer.statusCode, message: answer.statusCode < 300 ? null : answer.body }
+          }
+          const rm = async (): Promise<{ status: number; message: string | null }> => {
+            if (target.server !== '' && deps.remote !== undefined) return deps.remote.remove(target.server, target.id)
+            const answer = await deps.inject({
+              method: 'POST',
+              url: '/api/terminals/agent.rm',
+              payload: { agent: target.id },
+            })
+            return { status: answer.statusCode, message: answer.statusCode < 300 ? null : answer.body }
+          }
+          if (!target.finished) {
+            const killed = await kill()
+            if (killed.status >= 400) {
+              const why = killed.message ?? `status ${String(killed.status)}`
+              return { result: refused(why), allowed: true, status: killed.status, detail: why }
+            }
+          }
+          if (!remove)
+            return { result: text(`stopped ${target.name}`), allowed: true, status: 200, detail: gate.detail }
+          let removed = { status: 0, message: null as string | null }
+          for (let attempt = 0; attempt < 20; attempt++) {
+            removed = await rm()
+            if (removed.status < 300 || removed.status !== 409) break
+            await new Promise((resolve) => setTimeout(resolve, target.server === '' ? 250 : 1000))
+          }
+          if (removed.status >= 300) {
+            const why = removed.message ?? `status ${String(removed.status)}`
+            return { result: refused(why), allowed: true, status: removed.status, detail: why }
+          }
+          await deps.spawned.forget(target.server, target.id)
+          return { result: text(`stopped and removed ${target.name}`), allowed: true, status: 200, detail: gate.detail }
         }),
     )
     return server

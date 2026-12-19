@@ -215,7 +215,7 @@ test('roles are made, listed, kept as the operator changed them, and deleted', n
     instructions: 'Digest.',
   }
   const none = { read: [], prompt: [], readableBy: [], promptableBy: [] }
-  await keepProfile(app.pg, roleName, spec.description, { modules: { memory: 'write' }, peers: none })
+  await keepProfile(app.pg, roleName, spec.description, { modules: { memory: 'write' }, peers: none, actions: {} })
   const kept = await putRole(app.pg, roleName, spec, true)
   assert.equal(kept.kind, 'claude')
   assert.equal(kept.cwd, null)
@@ -232,7 +232,7 @@ test('roles are made, listed, kept as the operator changed them, and deleted', n
   })
   assert.equal(changed.statusCode, 200)
   await send(app, 'PUT', `/profiles/${roleName}`, { modules: { memory: 'read' } })
-  await keepProfile(app.pg, roleName, spec.description, { modules: { memory: 'write' }, peers: none })
+  await keepProfile(app.pg, roleName, spec.description, { modules: { memory: 'write' }, peers: none, actions: {} })
   const again = await putRole(app.pg, roleName, spec, true)
   assert.deepEqual(again.options, { model: 'sonnet' })
   assert.equal(again.instructions, 'Digest well.')

@@ -23,14 +23,22 @@ would either get that token or nothing, and nobody would know afterwards what an
   may send prompts), `readableBy` (who may read it) and `promptableBy` (who may prompt it). A selector is `*` (any
   agent), `agent:<name>`, `id:<id>` or `profile:<name>`. Agent A reads B only when A's `read` names B **and** B's
   `readableBy` names A; prompts the same. An agent never reads or prompts itself.
-- **Profile**: `{ name, description, default, modules, peers }`, kept by name. A change applies to every agent of that
-  profile at its next tool call.
+- **Actions** (0.4.0): a decision on each action an agent may take, `deny`, `ask` or `allow`. `ask` asks the
+  operator each time: the call waits while a permission stands in the calling agent's own pending list in
+  `terminals` (Nuit shows it as any permission, with Allow and Deny), and goes on, or is refused, by the answer; no
+  answer within 270 s is a refusal. The actions and what each is when the profile says nothing: `argus_call`,
+  `peer_history`, `peer_prompt` (allow), `peer_start`, `peer_stop` (deny). A key may be narrowed: `peer_start:work`
+  (on the server `work`; `local` is this one), `argus_call:todoist`, `argus_call:todoist:write` (its routes marked
+  write), `argus_call:POST /api/todoist/tasks` (one route, as `/core/skill` names it); the narrowest key the profile
+  names decides. A decision never gives more than the levels and the peers lists: they are checked first.
+- **Profile**: `{ name, description, default, modules, peers, actions }`, kept by name. A change applies to every
+  agent of that profile at its next tool call.
 - **Default profile**: one profile at most is the default (`default: true`, set with `PUT /api/agents/default`). Every
   agent created while there is one is given it at once, as its assignment: an agent `terminals` starts after the
   module started (one there at the start, or found again after a restart, keeps what it has). Changing or clearing
   the default changes nothing for agents already given it.
 - **Assignment**: the profile an agent (by its id) is given, and its own **overrides** of it (a module's level, a
-  peers list, replacing the profile's). An agent with none may do nothing.
+  peers list, an action's decision, replacing the profile's). An agent with none may do nothing.
 - **Tools**: what an agent sees in its MCP server `argus` (declared in its session when its adapter takes MCP servers
   over ACP, `mcp` of the agent in `terminals`, and this module runs):
   - `argus_endpoints { module? }`: the routes it may call, with their description, mark and request schema;
@@ -45,6 +53,17 @@ would either get that token or nothing, and nobody would know afterwards what an
   - `peer_prompt { agent, text }`: sends another agent a prompt, prefixed `[from agent "<name>" (<id>)]`, at most
     `promptsPerMinute` a minute per sender. A busy agent takes it into its turn when its adapter steers, else
     `terminals` refuses it (409), which the tool says.
+  - `peer_start { name, kind, cwd, server?, model?, mode?, workspace?, fresh?, prompt? }` (0.4.0): starts a new agent
+    through `terminals`' `agent.start`, here or on a server of `remotes`; `prompt` is its first message, marked as
+    the caller's. The agent is kept in `agents.spawned` as started by the caller. Off unless the profile's
+    `peer_start` says `ask` or `allow`. While it waits for the operator or for a start that makes a workspace, the
+    client is sent MCP progress every 15 s, so that its own time limit does not end the call.
+  - `peer_stop { agent, remove? }` (0.4.0): stops (`agent.kill`) an agent the caller started, and with `remove`
+    forgets it (`agent.rm`). Any other agent is refused, whatever the profile says. Off unless `peer_stop` says `ask`
+    or `allow`. An agent counts as the caller's when the caller's id started it, or an agent of the same name and
+    profile did (a kept agent is started anew with a new id).
+
+  `peers_list` marks the caller's own agents `startedByYou`, and lists them even when the peers lists do not.
 
   `agent` is an agent's id or its exact name. A refusal is a tool result with `isError` and a reason, not an MCP error.
 
@@ -338,7 +357,7 @@ Not applicable: the module publishes no events. Read the audit with `audit()` or
 
 Postgres, schema `agents`, created at the module's start if missing (under an advisory lock):
 
-- `agents.profiles`: `name`, `description`, `rights` (jsonb: `modules`, `peers`), `is_default` (true for one at
+- `agents.profiles`: `name`, `description`, `rights` (jsonb: `modules`, `peers`, `actions`), `is_default` (true for one at
   most), `created_at`, `updated_at`.
 - `agents.assignments`: `agent` (its id), `profile`, `overrides` (jsonb), `updated_at`.
 - `agents.kept`: `role`, `agent`: the agent kept for a role. `agents.keys`: `agent`, `key`: the key an agent asks
@@ -347,6 +366,8 @@ Postgres, schema `agents`, created at the module's start if missing (under an ad
   `created_at`, `updated_at`.
 - `agents.service`: `agent` (its id), `role`, `started_at`, `ended_at`: the agents started in roles. Nothing deletes
   these rows.
+- `agents.spawned` (0.4.0): `server` (empty: this one), `agent`, `by_id`, `by_name`, `by_profile`, `name`, `at`: the
+  agents agents started with `peer_start`; a row goes when `peer_stop` removes its agent.
 - `agents.audit`: `id`, `at`, `agent`, `agent_name`, `profile`, `tool`, `target`, `allowed`, `status`, `detail`,
   `ms`; indexes on `(agent, at desc)` and `(at)`. Nothing deletes audit rows.
 
@@ -379,6 +400,10 @@ Everything outlives restarts. The list of routes open to agents is kept in memor
 - An agent to keep cannot be started (no such kind, its program missing, herdr-core away): logged as `the agent to
   keep for a role could not start`, and tried again each minute.
 - An MCP request of another protocol version than `2026-07-28` is answered with MCP's error `-32022`.
+- An action that asks: the operator declines, or does not answer within 270 s, or the calling agent's turn is
+  cancelled: the call is refused with that reason, audited `allowed: false`. A restart of the server forgets a
+  permission asked. A client that does not send a `progressToken` (or does not take a streamed answer) may give up
+  the call before the operator answers; the permission then goes too.
 
 ## Security
 
@@ -392,7 +417,12 @@ With `remotes`, the server runs `ssh` as its own user to each remote's machine a
 machine's Argus with its token, to list its agents, read their conversations and send them prompts: on that server
 it acts as the operator, for whichever of its own agents the entry names. An agent named in `promptableBy` can make
 another machine's agents act; an agent named in `readableBy` reads everything said there. What is sent travels as
-base64 inside the script, and only three fixed routes are ever asked.
+base64 inside the script, and only six fixed routes are ever asked (`agent.list`, `agent.get`, `agent.prompt`,
+and for `peer_start` and `peer_stop` `agent.start`, `agent.kill`, `agent.rm`).
+
+`peer_start` lets an agent start any kind of agent in any folder, here or on a server of `remotes`, with the
+default profile of that server's agents (as when the operator starts one); with `allow` no person sees it happen,
+so give it as `ask` unless the agent is trusted with that. `peer_stop` reaches only the caller's own agents.
 
 A service agent runs with no person watching: it gets only its role's profile, and every tool that is not Argus's
 is refused it, whatever its mode. Keep a role's profile as narrow as its task. A role's `instructions` and `options`

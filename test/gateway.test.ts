@@ -11,7 +11,7 @@ import { buildServer } from '../../../src/server.ts'
 import { makeModules, testConfig, TOKEN } from '../../../test/helpers.ts'
 import type { AgentView, Entry } from '../../terminals/index.ts'
 import { gateway } from '../gateway.ts'
-import type { Gateway, GatewayDeps } from '../gateway.ts'
+import type { Gateway, GatewayDeps, SpawnedAgent } from '../gateway.ts'
 import { NO_RIGHTS } from '../rights.ts'
 import type { Party, Rights } from '../rights.ts'
 
@@ -46,6 +46,8 @@ async function setup(
   profiles: Record<string, { profile: string | null; rights: Rights }>,
   promptsPerMinute = 6,
   remote?: GatewayDeps['remote'],
+  // What the operator answers to each permission asked, in turn; undefined: no answer until the wait ends.
+  answers: (string | undefined)[] = [],
 ) {
   const modulesDir = await makeModules({
     shop: {
@@ -66,6 +68,9 @@ async function setup(
   const audits: { tool: string; target: string | null; allowed: boolean; status: number | null }[] = []
   // What was called inside the server, and for which agent.
   const calledFor: string[] = []
+  // The permissions asked of the operator: on whose behalf, and what they said.
+  const asked: { agent: string; title: string }[] = []
+  const spawned: SpawnedAgent[] = []
   const conversation: Entry[] = [
     { kind: 'user', text: 'Pull the invoice logic out.' },
     { kind: 'tool', id: 't1', title: 'Read invoice.ts', status: 'completed' } as unknown as Entry,
@@ -78,6 +83,29 @@ async function setup(
       calledFor.push(`${agent ?? '-'} ${method} ${url}`)
       if (url.startsWith('/api/terminals/')) {
         prompts.push({ url, payload })
+        const body = payload as { agent?: string; name?: string; kind?: string }
+        if (url.endsWith('/agent.start')) {
+          const made = view(`new${String(agents.length)}`, body.name ?? 'new')
+          agents.push(made)
+          return {
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ agent: made }),
+          }
+        }
+        if (url.endsWith('/agent.kill')) {
+          const ended = agents.find((a) => a.id === body.agent)
+          if (ended !== undefined) Object.assign(ended, { state: 'finished' })
+        }
+        if (url.endsWith('/agent.rm')) {
+          const at = agents.findIndex((a) => a.id === body.agent)
+          if (at >= 0) agents.splice(at, 1)
+          return {
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ removed: body.agent }),
+          }
+        }
         return { statusCode: 200, headers: { 'content-type': 'application/json' }, body: '{"agent":{}}' }
       }
       const r = await app.argus.inject({
@@ -99,6 +127,27 @@ async function setup(
     audit: async (entry) => {
       audits.push({ tool: entry.tool, target: entry.target, allowed: entry.allowed, status: entry.status })
     },
+    ask: async (agent, title, signal) => {
+      asked.push({ agent, title })
+      const answer = answers.shift()
+      if (answer !== undefined) return answer
+      // No answer: the wait ends with the signal.
+      await new Promise((resolve) => {
+        signal.addEventListener('abort', resolve, { once: true })
+      })
+      return undefined
+    },
+    spawned: {
+      add: async (row) => {
+        spawned.push(row)
+      },
+      list: async () => [...spawned],
+      forget: async (server, agent) => {
+        const at = spawned.findIndex((r) => r.server === server && r.agent === agent)
+        if (at >= 0) spawned.splice(at, 1)
+      },
+    },
+    approvalMs: 200,
     maxResponseBytes: 4096,
     historyLimit: 100,
     promptsPerMinute,
@@ -128,7 +177,7 @@ async function setup(
     const said = outcome.result?.content?.[0]?.text ?? ''
     return { said, error: outcome.result?.isError === true, content: outcome.result?.content ?? [] }
   }
-  return { ask, tool, prompts, audits, calledFor, g, agents }
+  return { ask, tool, prompts, audits, calledFor, g, agents, asked, spawned }
 }
 
 const peers = (p: Partial<Rights['peers']>): Rights['peers'] => ({
@@ -141,13 +190,18 @@ const peers = (p: Partial<Rights['peers']>): Rights['peers'] => ({
 const PROFILES = {
   lead1: {
     profile: 'lead',
-    rights: { modules: { shop: 'write' as const }, peers: peers({ read: ['*'], prompt: ['profile:builder'] }) },
+    rights: {
+      modules: { shop: 'write' as const },
+      peers: peers({ read: ['*'], prompt: ['profile:builder'] }),
+      actions: {} as Rights['actions'],
+    },
   },
   build1: {
     profile: 'builder',
     rights: {
       modules: { shop: 'read' as const },
       peers: peers({ readableBy: ['profile:lead'], promptableBy: ['profile:lead'] }),
+      actions: {} as Rights['actions'],
     },
   },
 }
@@ -159,7 +213,7 @@ test('discovery and the five tools, over MCP 2026-07-28; another version is refu
   const listed = await ask('lead1', 'tools/list')
   assert.deepEqual(
     listed.result?.tools?.map((t) => t.name),
-    ['argus_endpoints', 'argus_call', 'peers_list', 'peer_history', 'peer_prompt'],
+    ['argus_endpoints', 'argus_call', 'peers_list', 'peer_history', 'peer_prompt', 'peer_start', 'peer_stop'],
   )
   const old = await ask(
     'lead1',
@@ -294,7 +348,7 @@ const far = (id: string, name: string) => ({
   view: view(id, name),
   party: {
     who: { id: `work/${id}`, name, profile: null },
-    rights: { modules: {}, peers: peers({ readableBy: ['profile:lead'], promptableBy: ['id:lead1'] }) },
+    rights: { modules: {}, peers: peers({ readableBy: ['profile:lead'], promptableBy: ['id:lead1'] }), actions: {} },
   },
 })
 
@@ -316,6 +370,10 @@ test("another server's agents: listed with their server, read and prompted only 
       sent.push([server, id, words])
       return id === 'w2' ? { status: 409, message: 'the agent is in a turn' } : { status: 200, message: null }
     },
+    servers: () => ['work'],
+    start: async () => ({ status: 500, agent: null, message: 'not in this test' }),
+    kill: async () => ({ status: 500, message: 'not in this test' }),
+    remove: async () => ({ status: 500, message: 'not in this test' }),
   }
   // Here the lead may prompt any agent that lets it.
   const profiles = {
@@ -375,4 +433,162 @@ test("another server's agents: listed with their server, read and prompted only 
     (await tool('lead1', 'peer_history', { agent: 'work/w1' })).said,
     /the server "work" cannot be reached: ssh timed out/,
   )
+})
+
+test('peer_start and peer_stop: refused unless the profile says; asked of the operator; only its own agents stopped', async () => {
+  const asking = {
+    ...PROFILES,
+    lead1: {
+      ...PROFILES.lead1,
+      rights: { ...PROFILES.lead1.rights, actions: { peer_start: 'ask', peer_stop: 'allow' } as Rights['actions'] },
+    },
+  }
+  // Without a word in the profile: refused, and the operator is not asked.
+  const plain = await setup(PROFILES)
+  const no = await plain.tool('lead1', 'peer_start', { name: 'helper', kind: 'codex', cwd: '/w' })
+  assert.deepEqual([no.error, no.said], [true, 'refused: your profile does not allow peer_start'])
+  assert.deepEqual(plain.asked, [])
+
+  // Asked: declined, then not answered, then allowed.
+  const { tool, asked, spawned, prompts, agents, audits } = await setup(asking, 6, undefined, [
+    'deny',
+    undefined,
+    'allow',
+  ])
+  const declined = await tool('lead1', 'peer_start', { name: 'helper', kind: 'codex', cwd: '/w' })
+  assert.equal(declined.said, 'refused: the operator declined')
+  assert.deepEqual(asked.at(0), {
+    agent: 'lead1',
+    title: 'lead asks to start an agent "helper" (codex) in /w on this server',
+  })
+  const silent = await tool('lead1', 'peer_start', { name: 'helper', kind: 'codex', cwd: '/w' })
+  assert.match(silent.said, /^refused: the operator did not answer within 0 s/)
+  const started = await tool('lead1', 'peer_start', {
+    name: 'helper',
+    kind: 'codex',
+    cwd: '/w',
+    model: 'gpt-6',
+    prompt: 'Look at the tests.',
+  })
+  const made = JSON.parse(started.said) as { started: string; name: string }
+  assert.equal(made.name, 'helper')
+  assert.deepEqual(prompts.at(-1), {
+    url: '/api/terminals/agent.start',
+    payload: {
+      kind: 'codex',
+      cwd: '/w',
+      name: 'helper',
+      options: { model: 'gpt-6' },
+      prompt: '[from agent "lead" (lead1)]\nLook at the tests.',
+    },
+  })
+  assert.deepEqual(
+    spawned.map((r) => [r.server, r.agent, r.byId]),
+    [['', made.started, 'lead1']],
+  )
+  const listed = JSON.parse((await tool('lead1', 'peers_list')).said) as { id: string; startedByYou?: boolean }[]
+  assert.equal(listed.find((v) => v.id === made.started)?.startedByYou, true)
+  assert.deepEqual(
+    audits.filter((a) => a.tool === 'peer_start').map((a) => a.allowed),
+    [false, false, true],
+  )
+
+  // Stopping: only its own agent; another's is refused, whatever the profile says.
+  assert.match((await tool('lead1', 'peer_stop', { agent: 'build1' })).said, /you may stop only the agents you started/)
+  assert.equal((await tool('lead1', 'peer_stop', { agent: made.started })).said, 'stopped helper')
+  assert.equal(agents.find((a) => a.id === made.started)?.state, 'finished')
+  assert.equal(
+    (await tool('lead1', 'peer_stop', { agent: made.started, remove: true })).said,
+    'stopped and removed helper',
+  )
+  assert.equal(
+    agents.some((a) => a.id === made.started),
+    false,
+  )
+  assert.deepEqual(spawned, [])
+  // The agent that is not allowed to stop agents cannot, even its own.
+  assert.match(
+    (await plain.tool('lead1', 'peer_stop', { agent: 'build1' })).said,
+    /you may stop only the agents you started/,
+  )
+})
+
+test('an action marked ask asks before a route is called; one marked deny refuses it; reads stay as they were', async () => {
+  const marked = {
+    ...PROFILES,
+    lead1: {
+      ...PROFILES.lead1,
+      rights: {
+        ...PROFILES.lead1.rights,
+        actions: { 'argus_call:shop:write': 'ask', 'argus_call:GET /api/shop/items/:id': 'deny' } as Rights['actions'],
+      },
+    },
+  }
+  const { tool, asked } = await setup(marked, 6, undefined, ['allow'])
+  const added = await tool('lead1', 'argus_call', { method: 'POST', path: '/api/shop/items', body: { name: 'pear' } })
+  assert.deepEqual(JSON.parse(added.said), { status: 201, body: { added: 'pear' } })
+  assert.deepEqual(asked, [{ agent: 'lead1', title: 'lead asks to call POST /api/shop/items' }])
+  assert.deepEqual(JSON.parse((await tool('lead1', 'argus_call', { method: 'GET', path: '/api/shop/items' })).said), {
+    status: 200,
+    body: ['apple'],
+  })
+  assert.equal(asked.length, 1, 'a read is not asked')
+  assert.match(
+    (await tool('lead1', 'argus_call', { method: 'GET', path: '/api/shop/items/7' })).said,
+    /refused: your profile does not allow/,
+  )
+})
+
+test('peer_start on another server: the start and the stop go there', async () => {
+  const calls: string[] = []
+  const remote: NonNullable<GatewayDeps['remote']> = {
+    list: async () => ({ peers: [far('w9', 'helper')], unreachable: [] }),
+    conversation: async () => [],
+    prompt: async () => ({ status: 200, message: null }),
+    servers: () => ['work'],
+    start: async (server, body) => {
+      calls.push(`start ${server} ${String(body.name)} ${String(body.workspace)}`)
+      return { status: 200, agent: view('w9', 'helper'), message: null }
+    },
+    kill: async (server, id) => {
+      calls.push(`kill ${server} ${id}`)
+      return { status: 200, message: null }
+    },
+    remove: async (server, id) => {
+      calls.push(`rm ${server} ${id}`)
+      return { status: 200, message: null }
+    },
+  }
+  const allowed = {
+    ...PROFILES,
+    lead1: {
+      ...PROFILES.lead1,
+      rights: {
+        ...PROFILES.lead1.rights,
+        actions: { peer_start: 'allow', 'peer_stop:work': 'allow' } as Rights['actions'],
+      },
+    },
+  }
+  const { tool } = await setup(allowed, 6, remote)
+  assert.match(
+    (await tool('lead1', 'peer_start', { name: 'x', kind: 'codex', cwd: '/w', server: 'mars' })).said,
+    /no server "mars"; the servers: work/,
+  )
+  const started = JSON.parse(
+    (
+      await tool('lead1', 'peer_start', {
+        name: 'helper',
+        kind: 'codex',
+        cwd: '/root',
+        server: 'work',
+        workspace: 'codex-1',
+      })
+    ).said,
+  ) as { started: string }
+  assert.equal(started.started, 'work/w9')
+  assert.equal(
+    (await tool('lead1', 'peer_stop', { agent: 'work/w9', remove: true })).said,
+    'stopped and removed helper',
+  )
+  assert.deepEqual(calls, ['start work helper codex-1', 'kill work w9', 'rm work w9'])
 })

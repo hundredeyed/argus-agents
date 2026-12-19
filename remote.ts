@@ -8,10 +8,11 @@ import type { AgentView, Entry } from '../terminals/index.ts'
 
 const TARGET = /^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$/
 const URL = /^https?:\/\/[A-Za-z0-9.:-]+$/
-// The three calls this module makes there. Nothing else is ever put into the script.
-const VERBS = ['list', 'get', 'prompt'] as const
+// The calls this module makes there. Nothing else is ever put into the script.
+const VERBS = ['list', 'get', 'prompt', 'start', 'kill', 'rm'] as const
 type Verb = (typeof VERBS)[number]
-const TIMEOUT_MS = 90_000
+// How long a call may take there, in seconds: a start may make a workspace first (hvm apply), which takes minutes.
+const SECONDS: Record<Verb, number> = { list: 60, get: 60, prompt: 60, start: 1200, kill: 60, rm: 60 }
 
 export interface Ran {
   code: number | null
@@ -19,15 +20,15 @@ export interface Ran {
   stderr: string
 }
 
-/** Runs ssh with a script on its stdin. */
-export type RunSsh = (args: string[], script: string) => Promise<Ran>
+/** Runs ssh with a script on its stdin, for at most `ms`. */
+export type RunSsh = (args: string[], script: string, ms: number) => Promise<Ran>
 
-const runSsh: RunSsh = (args, script) =>
+const runSsh: RunSsh = (args, script, ms) =>
   new Promise((resolve, reject) => {
     const child = spawn('ssh', args, { stdio: ['pipe', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
-    const timer = setTimeout(() => child.kill('SIGKILL'), TIMEOUT_MS)
+    const timer = setTimeout(() => child.kill('SIGKILL'), ms)
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString()
     })
@@ -74,6 +75,12 @@ export interface RemoteAgents {
   conversation(id: string, from: number): Promise<Entry[]>
   /** Sends an agent a prompt; resolves to the server's status and, when it refused, its words. */
   prompt(id: string, text: string): Promise<{ status: number; message: string | null }>
+  /** Starts an agent there (agent.start's body); resolves to the status, the agent when it started, else the words. */
+  start(body: Record<string, unknown>): Promise<{ status: number; agent: AgentView | null; message: string | null }>
+  /** Ends an agent there (agent.kill). */
+  kill(id: string): Promise<{ status: number; message: string | null }>
+  /** Forgets a finished agent there with its files (agent.rm). */
+  remove(id: string): Promise<{ status: number; message: string | null }>
 }
 
 /** A server reached as `target` (user@host, or a host of the ssh config), listening there at `url`. */
@@ -85,10 +92,14 @@ export function sshAgents(target: string, url: string, run: RunSsh = runSsh): Re
   const call = async (verb: Verb, body: Record<string, unknown>): Promise<RemoteAnswer> => {
     const encoded = Buffer.from(JSON.stringify(body)).toString('base64')
     const script =
-      `printf %s '${encoded}' | base64 -d | curl -sS --max-time 60 -w '\\n%{http_code}' ` +
+      `printf %s '${encoded}' | base64 -d | curl -sS --max-time ${String(SECONDS[verb])} -w '\\n%{http_code}' ` +
       `-H "Authorization: Bearer $(argus token)" -H 'content-type: application/json' --data-binary @- ` +
       `'${url}/api/terminals/agent.${verb}'\n`
-    const ran = await run(['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target, 'sh', '-s'], script)
+    const ran = await run(
+      ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target, 'sh', '-s'],
+      script,
+      (SECONDS[verb] + 30) * 1000,
+    )
     if (ran.code !== 0)
       throw new Error(`ssh ${target} failed (${String(ran.code)}): ${ran.stderr.trim().slice(0, 300) || 'no words'}`)
     const cut = ran.stdout.lastIndexOf('\n')
@@ -120,6 +131,19 @@ export function sshAgents(target: string, url: string, run: RunSsh = runSsh): Re
     async prompt(id, text) {
       const answer = await call('prompt', { agent: id, text })
       return { status: answer.status, message: answer.status === 200 ? null : said(answer) }
+    },
+    async start(body) {
+      const answer = await call('start', body)
+      const agent = isRecord(answer.body) && isAgentView(answer.body.agent) ? answer.body.agent : null
+      return { status: answer.status, agent, message: answer.status === 200 ? null : said(answer) }
+    },
+    async kill(id) {
+      const answer = await call('kill', { agent: id })
+      return { status: answer.status, message: answer.status === 200 ? null : said(answer) }
+    },
+    async remove(id) {
+      const answer = await call('rm', { agent: id })
+      return { status: answer.status, message: answer.status < 300 ? null : said(answer) }
     },
   }
 }

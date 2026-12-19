@@ -17,6 +17,14 @@ async function setup() {
         served.push(agent)
         return { content: [{ type: 'text', text: `you are ${agent}` }] }
       })
+      // A tool that takes a while and says so meanwhile, as one waiting for the operator does.
+      server.registerTool('slow', { description: 'Takes a while.', inputSchema: z.object({}) }, async (_args, ctx) => {
+        const token = ctx.mcpReq._meta?.progressToken
+        if (token !== undefined)
+          await ctx.mcpReq.notify({ method: 'notifications/progress', params: { progressToken: token, progress: 1 } })
+        await new Promise((resolve) => setTimeout(resolve, 600))
+        return { content: [{ type: 'text', text: 'done' }] }
+      })
       return server
     },
     warn: () => undefined,
@@ -74,11 +82,48 @@ test('with its key an agent lists and calls its own tools, as an HTTP client of 
   const tools = Array.isArray(listed.result?.tools) ? (listed.result.tools as { name: string }[]) : []
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    ['whoami'],
+    ['whoami', 'slow'],
   )
   const called = await answerOf(
     await post({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'whoami', arguments: {} } }, 'key-of-a1'),
   )
   assert.deepEqual(called.result?.content, [{ type: 'text', text: 'you are a1' }])
   assert.deepEqual(served, ['a1'])
+})
+
+test('a tool that takes a while: its progress reaches the client before its answer, not with it', async (t) => {
+  const { listener, post } = await setup()
+  t.after(() => listener.close())
+  await post(
+    {
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '0' } },
+    },
+    'key-of-a1',
+  )
+  const started = Date.now()
+  const response = await post(
+    {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'slow', arguments: {}, _meta: { progressToken: 'p1' } },
+    },
+    'key-of-a1',
+  )
+  assert.ok(response.body !== null)
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let seen = ''
+  let progressAt: number | undefined
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    seen += decoder.decode(value)
+    if (progressAt === undefined && seen.includes('notifications/progress')) progressAt = Date.now() - started
+  }
+  assert.ok(progressAt !== undefined && progressAt < 400, `the progress came at ${String(progressAt)} ms`)
+  assert.ok(seen.includes('"done"'))
 })

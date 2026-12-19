@@ -69,14 +69,27 @@ export async function serveMcpHttp(port: number, deps: McpHttpDeps): Promise<Mcp
     }
     const headers = new Headers()
     for (const [name, value] of Object.entries(request.headers)) if (typeof value === 'string') headers.set(name, value)
+    // A client that goes away ends the request: a tool waiting for the operator stops waiting.
+    const gone = new AbortController()
+    response.on('close', () => {
+      if (!response.writableFinished) gone.abort()
+    })
     const asked = new Request(`http://127.0.0.1${PATH}`, {
       method: request.method ?? 'GET',
       headers,
+      signal: gone.signal,
       ...(body.length > 0 && { body: body.toString('utf8') }),
     })
     const answered = await handlerFor(agent).fetch(asked, { authInfo: { token: key, clientId: agent, scopes: [] } })
     response.writeHead(answered.status, Object.fromEntries(answered.headers))
-    response.end(Buffer.from(await answered.arrayBuffer()))
+    // Passed on as it comes: an answer that is an SSE stream carries progress while a tool waits (for the operator,
+    // say), and a client counts its time limit from the last of them.
+    if (answered.body === null) {
+      response.end()
+      return
+    }
+    for await (const chunk of answered.body) response.write(chunk)
+    response.end()
   }
 
   const server = http.createServer((request, response) => {

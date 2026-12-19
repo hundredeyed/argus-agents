@@ -9,7 +9,7 @@ function setup(answers: Record<string, Ran>) {
   const ran: { args: string[]; script: string }[] = []
   const run = async (args: string[], script: string): Promise<Ran> => {
     ran.push({ args, script })
-    const verb = /agent\.(list|get|prompt)'/.exec(script)?.[1] ?? ''
+    const verb = /agent\.(list|get|prompt|start|kill|rm)'/.exec(script)?.[1] ?? ''
     return answers[verb] ?? { code: 0, stdout: '{"message":"no such verb"}\n404', stderr: '' }
   }
   return { agents: sshAgents('root@10.0.0.5', 'http://127.0.0.1:7700', run), ran }
@@ -62,4 +62,28 @@ test('a busy agent, a server that refuses and a machine that cannot be reached a
   await assert.rejects(down.agents.list(), /ssh root@10\.0\.0\.5 failed \(255\): ssh: connect to host/)
   assert.throws(() => sshAgents('-oProxyCommand=evil', 'http://127.0.0.1:7700'), /not an ssh target/)
   assert.throws(() => sshAgents('work', "http://127.0.0.1:7700/';x"), /not a server address/)
+})
+
+test('an agent is started, stopped and forgotten there; a start may take minutes', async () => {
+  const view = { id: 'a9', name: 'helper', kind: 'codex', state: 'live', busy: false }
+  const s = setup({
+    start: ok({ agent: view }),
+    kill: ok({ agent: { ...view, state: 'finished' } }),
+    rm: ok({ removed: 'a9' }),
+  })
+  assert.deepEqual(await s.agents.start({ kind: 'codex', cwd: '/root', name: 'helper' }), {
+    status: 200,
+    agent: view,
+    message: null,
+  })
+  assert.deepEqual(sentBy(s.ran[0]?.script ?? ''), { kind: 'codex', cwd: '/root', name: 'helper' })
+  assert.match(s.ran[0]?.script ?? '', /--max-time 1200 /)
+  assert.deepEqual(await s.agents.kill('a9'), { status: 200, message: null })
+  assert.deepEqual(await s.agents.remove('a9'), { status: 200, message: null })
+  const refused = setup({ start: ok({ message: 'no agent kind "x"' }, 400) })
+  assert.deepEqual(await refused.agents.start({ kind: 'x', cwd: '/', name: 'y' }), {
+    status: 400,
+    agent: null,
+    message: 'no agent kind "x"',
+  })
 })
